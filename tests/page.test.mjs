@@ -74,16 +74,16 @@ async function serve(page, { index = freshIndex(), indexStatus = 200, meteo = CL
     if (req.method() === "OPTIONS") return route.fulfill({ status: 204, headers: { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Authorization, Content-Type", "Access-Control-Allow-Methods": "GET, POST" } });
     const okKey = auth === "Bearer " + PRO_KEY;
     const st = { status: proStatus, active: ["active", "trialing"].includes(proStatus), period_end: 1800000000, email: "ph…@example.com", plan: "year" };
-    if (url.pathname === "/status") return okKey ? send(200, st) : send(401, { error: "That licence key isn't valid." });
+    if (url.pathname === "/status") return okKey ? send(200, st) : send(401, { error: "That license key isn't valid." });
     if (url.pathname === "/forecast" || url.pathname === "/elevation") {
-      if (!okKey) return send(401, { error: "That licence key isn't valid." });
+      if (!okKey) return send(401, { error: "That license key isn't valid." });
       const real = "https://api.open-meteo.com/v1" + url.pathname + url.search;
       return meteoFake({ request: () => ({ url: () => real }), fulfill: (r) => route.fulfill({ ...r, headers: { "Access-Control-Allow-Origin": "*" } }) });
     }
     if (url.pathname === "/activate") return send(200, { key: PRO_KEY, ...st, status: "trialing", active: true });
     if (url.pathname === "/restore") {
       const b = JSON.parse(req.postData() || "{}");
-      return b.key === PRO_KEY && b.email === "photo@example.com" ? send(200, { key: PRO_KEY, ...st }) : send(401, { error: "That email and licence key don't match a SkyFire Pro purchase." });
+      return b.key === PRO_KEY && b.email === "photo@example.com" ? send(200, { key: PRO_KEY, ...st }) : send(401, { error: "That email and license key don't match a SkyFire Pro purchase." });
     }
     if (url.pathname === "/checkout") return send(200, { url: `${ORIGIN}/pro.html?session=cs_test_1` });
     return send(404, { error: "Not found" });

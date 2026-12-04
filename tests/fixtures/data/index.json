@@ -24,6 +24,15 @@
    "subtitle": "Bigger dots = clearer, darker sky",
    "file": "aurora.json",
    "error": null
+  },
+  {
+   "id": "denali",
+   "label": "Denali View",
+   "when": "2026-11-03T19:00:00Z",
+   "title": "Denali View · next 2 days",
+   "subtitle": "Chance Denali shows from any spot, hour by hour",
+   "file": "denali.json",
+   "error": null
   }
  ],
  "spots": [

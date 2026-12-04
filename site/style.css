@@ -415,3 +415,61 @@ body.has-upload #photo-hint { display: none; }
 
 /* the panel-size handle speaks for itself: keep its name for screen readers only */
 #light-size-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+/* ===== One design language (shared with Wild Ice) =====
+   Visible edges on everything, two shadows (cards and floating panels), one accent,
+   section headings with a short accent bar, cards 14px / controls 10px / pills round. */
+:root {
+  --edge: #46587a; --float: rgba(17, 27, 42, 0.95); --accent: var(--fire);
+  --r-card: 14px; --r-ctl: 10px;
+  --shadow-card: 0 2px 6px rgba(0, 0, 0, .35), 0 8px 20px rgba(0, 0, 0, .25);
+  --shadow-float: 0 0 0 1px rgba(0, 0, 0, .6), 0 4px 10px rgba(0, 0, 0, .55), 0 18px 44px rgba(0, 0, 0, .7);
+}
+a { color: var(--text); text-underline-offset: 3px; }
+
+/* header: an edge and a soft shadow onto the page */
+.site-header { position: relative; z-index: 2; border-bottom-color: var(--edge); box-shadow: 0 4px 14px rgba(0, 0, 0, .45); }
+
+/* the map: a raised frame */
+.map-wrap { border-color: var(--edge); border-radius: var(--r-card); box-shadow: var(--shadow-card); }
+body.full .map-wrap { box-shadow: none; }
+
+/* floating things over the map */
+.ctl, .sunbox, .map-note, .pano-btn { background: var(--float); border: 1px solid var(--edge); box-shadow: var(--shadow-float); }
+.ctl, .pano-btn { border-radius: var(--r-ctl); }
+.sunbox, .map-note { border-radius: var(--r-card); }
+.ctl:hover, .pano-btn:hover { border-color: var(--accent); }
+.ctl[aria-pressed="true"], .pano-btn[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.leaflet-touch .leaflet-bar, .leaflet-bar { border: 1px solid var(--edge) !important; box-shadow: var(--shadow-float) !important; border-radius: var(--r-ctl); }
+.leaflet-bar a { background: var(--float); border-bottom-color: var(--edge); }
+.leaflet-control-attribution { border: 1px solid var(--edge); border-right: 0; border-bottom: 0; border-top-left-radius: 6px; }
+.leaflet-popup-content-wrapper { border: 1px solid var(--edge); border-radius: var(--r-card); box-shadow: var(--shadow-float); }
+.leaflet-popup-tip { border: 1px solid var(--edge); }
+
+/* cards under the map */
+.light, .space, .moon-card { border-color: var(--edge); border-radius: var(--r-card); box-shadow: var(--shadow-card); }
+.light.pano-full { box-shadow: none; }
+.sw-item { border: 1px solid var(--edge); border-radius: var(--r-ctl); }
+.pano, .section { border: 1px solid var(--edge); border-radius: var(--r-ctl); }
+.stale { border: 1px solid #6b5420; border-radius: var(--r-ctl); }
+
+/* section headings: the accent bar */
+.sun-head, .moon-name, .light-pro-title, .pf-title, .pop-name { display: flex; align-items: center; gap: 8px; }
+.sun-head::before, .moon-name::before, .light-pro-title::before, .pf-title::before, .pop-name::before {
+  content: ""; width: 4px; height: 14px; border-radius: 2px; background: var(--accent); flex: none; }
+
+/* buttons: one primary (fire), one secondary (edged), one link */
+.btn-pro, .pf-btn { box-shadow: 0 2px 8px rgba(0, 0, 0, .4); }
+.btn-pro.alt, .pf-btn.alt { box-shadow: none; }
+.btn-pro.alt, .pf-btn.alt, .light-more, .model, .photo-btn, .hour, .tabs { border-color: var(--edge); }
+.tabs { border: 1px solid var(--edge); }
+.btn-pro.alt:hover, .pf-btn.alt:hover, .light-more:hover, .model:hover, .photo-btn:hover, .hour:hover { border-color: var(--accent); color: var(--text); }
+.light-more[aria-pressed="true"], .light-more[aria-expanded="true"], .model[aria-pressed="true"] { border-color: var(--accent); color: var(--text); }
+.get-app-btn { box-shadow: 0 2px 8px rgba(0, 0, 0, .4); }
+.get-app-btn:focus-visible, .tab:focus-visible, .ctl:focus-visible, .hour:focus-visible, .light-more:focus-visible,
+.model:focus-visible, .photo-btn:focus-visible, .pano-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* dialog and form fields */
+.photo-dlg { border-color: var(--edge); border-radius: var(--r-card); box-shadow: var(--shadow-float); }
+.pf-field input[type=file], .pf-field input#pf-name { border-color: var(--edge); border-radius: var(--r-ctl); }
+.pf-field input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }

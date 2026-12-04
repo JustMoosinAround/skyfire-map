@@ -18,7 +18,7 @@ const ORIGIN = "http://skymap.test";
 const PHONE = { width: 390, height: 844 };
 const DESKTOP = { width: 1280, height: 800 };
 const SPOT = "Hatcher Pass <North> & Gap";
-const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css",
+const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".webmanifest": "application/manifest+json",
   ".json": "application/json", ".png": "image/png", ".svg": "image/svg+xml" };
 
 const fixture = (name) => JSON.parse(readFileSync(join(FIXTURES, name), "utf8"));
@@ -29,8 +29,75 @@ function freshIndex() {
   return { ...INDEX, updated: new Date(Date.now() - 3600e3).toISOString() };
 }
 
-async function serve(page, { index = freshIndex(), indexStatus = 200 } = {}) {
+// A fake Open-Meteo: cover(lat, lon, layer, model) -> %, for every hour of the requested days.
+const CLEAR = () => 0;
+const FLAT = () => 0;
+function meteoRoute(cover, status = 200, elevation = FLAT) {
+  return async (route) => {
+    if (status !== 200) return route.fulfill({ status, body: "error" });
+    const url = new URL(route.request().url()), q = url.searchParams;
+    const lats = q.get("latitude").split(",").map(Number), lons = q.get("longitude").split(",").map(Number);
+    if (url.pathname === "/v1/elevation") {
+      return route.fulfill({ status: 200, contentType: "application/json",
+        body: JSON.stringify({ elevation: lats.map((lat, i) => elevation(lat, lons[i])) }) });
+    }
+    const start = Date.parse(q.get("start_date") + "T00:00:00Z"), end = Date.parse(q.get("end_date") + "T23:00:00Z");
+    const time = [];
+    for (let t = start; t <= end; t += 3600e3) time.push(new Date(t).toISOString().slice(0, 16));
+    const models = q.get("models").split(",");
+    const entries = lats.map((lat, i) => {
+      const hourly = { time };
+      for (const m of models) for (const l of ["low", "mid", "high"]) hourly[`cloud_cover_${l}_${m}`] = time.map(() => cover(lat, lons[i], l, m));
+      if ((q.get("hourly") || "").includes("precipitation")) {
+        for (const m of models) hourly[`precipitation_${m}`] = time.map((t) => cover(lat, lons[i], "rain", m, t));
+      }
+      return { latitude: lat, longitude: lons[i], hourly };
+    });
+    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(entries.length === 1 ? entries[0] : entries) });
+  };
+}
+
+const PRO_API = "https://pro.test";
+const PRO_KEY = "sf_0123456789abcdef0123456789abcdef_AAAAAAAAAAAAAAAAAAAAAA";
+function proIndex(extra = {}) {
+  return { ...freshIndex(), pro: { enabled: true, api: PRO_API, price_month: "$4.99", price_year: "$29", trial_days: 7, tiles_url: "", ...extra } };
+}
+async function serve(page, { index = freshIndex(), indexStatus = 200, meteo = CLEAR, meteoStatus = 200, elevation = FLAT, proStatus = "active", proLog = null } = {}) {
   await page.route(/tile\.openstreetmap\.org/, (r) => r.abort());
+  await page.route(/gibs\.earthdata\.nasa\.gov/, (r) => r.abort());
+  await page.route(/api\.open-meteo\.com/, meteoRoute(meteo, meteoStatus, elevation));
+  const meteoFake = meteoRoute(meteo, meteoStatus, elevation);
+  await page.route(`${PRO_API}/**`, async (route) => {
+    const req = route.request(), url = new URL(req.url()), auth = req.headers()["authorization"] || "";
+    if (proLog) proLog.push(req.method() + " " + url.pathname + (auth ? " auth" : ""));
+    const send = (status, body) => route.fulfill({ status, contentType: "application/json", headers: { "Access-Control-Allow-Origin": "*" }, body: JSON.stringify(body) });
+    if (req.method() === "OPTIONS") return route.fulfill({ status: 204, headers: { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Authorization, Content-Type", "Access-Control-Allow-Methods": "GET, POST" } });
+    const okKey = auth === "Bearer " + PRO_KEY;
+    const st = { status: proStatus, active: ["active", "trialing"].includes(proStatus), period_end: 1800000000, email: "ph…@example.com", plan: "year" };
+    if (url.pathname === "/status") return okKey ? send(200, st) : send(401, { error: "That licence key isn't valid." });
+    if (url.pathname === "/forecast" || url.pathname === "/elevation") {
+      if (!okKey) return send(401, { error: "That licence key isn't valid." });
+      const real = "https://api.open-meteo.com/v1" + url.pathname + url.search;
+      return meteoFake({ request: () => ({ url: () => real }), fulfill: (r) => route.fulfill({ ...r, headers: { "Access-Control-Allow-Origin": "*" } }) });
+    }
+    if (url.pathname === "/activate") return send(200, { key: PRO_KEY, ...st, status: "trialing", active: true });
+    if (url.pathname === "/restore") {
+      const b = JSON.parse(req.postData() || "{}");
+      return b.key === PRO_KEY && b.email === "photo@example.com" ? send(200, { key: PRO_KEY, ...st }) : send(401, { error: "That email and licence key don't match a SkyFire Pro purchase." });
+    }
+    if (url.pathname === "/checkout") return send(200, { url: `${ORIGIN}/pro.html?session=cs_test_1` });
+    return send(404, { error: "Not found" });
+  });
+  await page.route(/services\.swpc\.noaa\.gov/, (route) => {
+    const path = new URL(route.request().url()).pathname, t = (min) => new Date(Date.now() - min * 60000).toISOString().slice(0, 19);
+    const body = {
+      "/json/planetary_k_index_1m.json": [{ time_tag: t(10), estimated_kp: 2.33 }, { time_tag: t(2), estimated_kp: 4.33 }],
+      "/products/noaa-planetary-k-index-forecast.json": [0, 3, 6, 9, 12].map((h) => ({ time_tag: t(-h * 60), kp: 3 + h / 10, observed: "predicted" })),
+      "/products/summary/solar-wind-mag-field.json": { Bt: "9", Bz: "-7", TimeStamp: t(1).replace("T", " ") },
+      "/products/summary/solar-wind-speed.json": { WindSpeed: "540", TimeStamp: t(1).replace("T", " ") },
+    }[path];
+    return body ? route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) }) : route.fulfill({ status: 404, body: "" });
+  });
   await page.route(`${ORIGIN}/**`, async (route) => {
     let path = new URL(route.request().url()).pathname;
     if (path.endsWith("/")) path += "index.html";
@@ -54,6 +121,7 @@ async function open(viewport, opts = {}) {
   const errors = [];
   page.on("pageerror", (e) => errors.push(e));
   if (opts.init) await page.addInitScript(opts.init);
+  else if (!opts.imperial) await page.addInitScript(() => { try { localStorage.setItem("skymap.units", "metric"); } catch (e) {} });
   if (opts.fixedTime) await page.clock.setFixedTime(opts.fixedTime);
   await serve(page, opts);
   await page.goto(`${ORIGIN}/`);
@@ -76,11 +144,10 @@ const cases = {
     const { page, errors } = await open(vp);
     await waitDots(page);
     const labels = await page.locator('#tabs [role="tab"]').allTextContents();
-    assert.deepEqual(labels, ["Sunset", "Aurora"]);
+    assert.deepEqual(labels, ["Sunset", "Aurora", "Denali View"]);
     assert.equal(await activeTab(page), "Sunset");
-    assert.ok(await page.locator("#map canvas").count() >= 1, "canvas renderer");
     const when = await page.locator("#when").textContent();
-    assert.match(when, /Alaska time/);
+    assert.match(when, / AK$/);
     assert.match(when, /^Sunset Tue Nov 3, 4:51 PM/);
     assert.equal(await page.locator("#stale").isVisible(), false);
     assert.equal(await page.locator("#map").getAttribute("data-dots"), String(fixture("sunset.json").dots.length));
@@ -145,25 +212,15 @@ const cases = {
     assert.ok(text.includes(`Cloud overhead ${dot[7].overhead}% · to the north ${dot[7].north}%`), text);
   },
 
-  async "legend toggles"(vp) {
+  async "colour key follows the tab"(vp) {
     const { page } = await open(vp);
     await waitDots(page);
-    const toggle = page.locator("#legend-toggle");
-    const items = page.locator("#legend-body");
-    const startOpen = vp.width >= 700;
-    assert.equal(await toggle.getAttribute("aria-expanded"), String(startOpen));
-    assert.equal(await items.isVisible(), startOpen);
-    await toggle.click();
-    assert.equal(await toggle.getAttribute("aria-expanded"), String(!startOpen));
-    assert.equal(await items.isVisible(), !startOpen);
-    if (!startOpen) {
-      const text = await items.innerText();
-      for (const [, , label] of INDEX.legend.sky) assert.ok(text.includes(label), label);
-      assert.match(text, /bigger dot = better/i);
-      assert.match(text, /models disagree/i);
-    }
-    await toggle.click();
-    assert.equal(await items.isVisible(), startOpen);
+    const ticks = () => page.locator("#key-ticks span").allTextContents();
+    assert.deepEqual(await ticks(), ["0%", "25%", "50%", "75%", "100%"]);
+    assert.match(await page.locator("#key-bar").evaluate((e) => e.style.background), /linear-gradient/);
+    await page.getByRole("tab", { name: "Aurora" }).click();
+    await page.waitForSelector('#map[data-tab="aurora"][data-dots]');
+    assert.deepEqual(await ticks(), ["Cloudy", "Patchy", "Twilight", "Clear north", "Clear and dark"]);
   },
 
   async "stale banner"(vp) {
@@ -172,7 +229,7 @@ const cases = {
     await waitDots(page);
     const banner = page.locator("#stale");
     assert.equal(await banner.isVisible(), true);
-    assert.match(await banner.textContent(), /This forecast is out of date \(last updated .*\)/);
+    assert.match(await banner.textContent(), /Out of date \(updated .*\)/);
     assert.equal(await page.locator("#map").getAttribute("data-opacity"), "0.4");
   },
 
@@ -199,6 +256,25 @@ const cases = {
     assert.equal(await link.getAttribute("target"), "_top");
   },
 
+  async "embedded on a phone: one finger scrolls the page, two move the map"(vp) {
+    const context = await browser.newContext({ viewport: vp, hasTouch: true, isMobile: vp.width < 600 });
+    const page = await context.newPage();
+    await page.addInitScript(() => { try { localStorage.setItem("skymap.units", "metric"); } catch (e) {} });
+    await serve(page, {});
+    await page.route(`${ORIGIN}/embed-host.html`, (r) => r.fulfill({ contentType: "text/html",
+      body: `<!doctype html><body style="margin:0"><div style="height:300px">Site header</div><iframe src="${ORIGIN}/" style="width:100%;height:700px;border:0"></iframe></body>` }));
+    await page.goto(`${ORIGIN}/embed-host.html`);
+    const frame = page.frames().find((f) => f !== page.mainFrame());
+    await frame.waitForSelector("#map[data-dots]", { timeout: 5000 });
+    const drag = () => frame.evaluate(() => document.getElementById("map").classList.contains("leaflet-touch-drag"));
+    assert.equal(await drag(), false, "one-finger map dragging is off inside the embed");
+    assert.equal(await frame.locator("#map-hint").count(), 1);
+    await frame.locator("#btn-full").click();
+    await frame.waitForFunction(() => document.body.classList.contains("full"));
+    assert.equal(await drag(), true, "full screen moves the map with one finger again");
+    await context.close();
+  },
+
   async "contact link"(vp) {
     const { page } = await open(vp);
     await waitDots(page);
@@ -215,6 +291,7 @@ const cases = {
     assert.equal(await label.count(), 1);
     assert.equal(await label.textContent(), SPOT);
     assert.equal(await page.locator("north").count(), 0);
+    await page.evaluate(([lat, lon]) => window.skyMap.setView([lat, lon], 8, { animate: false }), [INDEX.spots[0].lat, INDEX.spots[0].lon]);
     await page.locator(".spot-marker").click();
     const popup = page.locator(".leaflet-popup-content");
     await popup.waitFor({ timeout: 3000 });
@@ -228,7 +305,7 @@ const cases = {
     await waitDots(page);
     assert.equal(await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone), "Europe/London");
     const when = await page.locator("#when").textContent();
-    assert.match(when, /^Sunset Tue Nov 3, 4:51 PM · updated .* Alaska time$/);
+    assert.match(when, /^Sunset Tue Nov 3, 4:51 PM · updated .* AK$/);
   },
 
   async "works when localStorage throws"(vp) {
@@ -238,82 +315,637 @@ const cases = {
       }),
     });
     await waitDots(page);
-    assert.deepEqual(await page.locator('#tabs [role="tab"]').allTextContents(), ["Sunset", "Aurora"]);
+    assert.deepEqual(await page.locator('#tabs [role="tab"]').allTextContents(), ["Sunset", "Aurora", "Denali View"]);
     await page.getByRole("tab", { name: "Aurora" }).click();
     await page.waitForSelector('#map[data-tab="aurora"][data-dots]');
     assert.deepEqual(errors, []);
   },
 
-  async "neighbouring dots never overlap"(vp) {
+  async "smooth colour layer, no dots"(vp) {
     const { page } = await open(vp);
     await waitDots(page);
-    const dots = fixture("sunset.json").dots;
-    // Same-row neighbours (adjacent longitudes at one latitude) with the largest combined q.
-    const rows = {};
-    for (const d of dots) (rows[d[0]] ||= []).push(d);
-    let pair = null;
-    for (const row of Object.values(rows)) {
-      row.sort((a, b) => a[1] - b[1]);
-      for (let i = 1; i < row.length; i++) {
-        if (!pair || row[i - 1][4] + row[i][4] > pair[0][4] + pair[1][4]) pair = [row[i - 1], row[i]];
-      }
-    }
-    const big = dots.find((d) => Math.abs(d[4] - 0.95) < 0.01);
-    const small = dots.find((d) => Math.abs(d[4] - 0.04) < 0.01);
-    assert.ok(pair && big && small, "fixture has a neighbour pair and q 0.95 / 0.04 dots");
-    const measure = (zoom) => page.evaluate(([zoom, a, b, big, small, km]) => {
-      const map = window.skyMap;
-      map.setView([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], zoom, { animate: false });
-      const radius = (d) => {
-        let r = null;
-        map.eachLayer((l) => {
-          if (l instanceof L.CircleMarker && l.options.fill !== false) {
-            const ll = l.getLatLng();
-            if (ll.lat === d[0] && ll.lng === d[1]) r = l.getRadius();
-          }
-        });
-        return r;
-      };
-      // map.project is unrounded (latLngToContainerPoint rounds to whole pixels).
-      const pa = map.project([a[0], a[1]]);
-      const pb = map.project([b[0], b[1]]);
-      const c = map.getCenter();
-      const dLon = km / (111.32 * Math.cos(c.lat * Math.PI / 180));
-      const spacing = map.project([c.lat, c.lng + dLon]).x - map.project(c).x;
-      return { zoom: map.getZoom(), ra: radius(a), rb: radius(b), dist: pa.distanceTo(pb),
-        big: radius(big), small: radius(small), spacing };
-    }, [zoom, pair[0], pair[1], big, small, INDEX.dot_spacing_km]);
-    for (const zoom of [6, 9]) {
-      const m = await measure(zoom);
-      assert.equal(m.zoom, zoom);
-      assert.ok(m.ra + m.rb < m.dist, `zoom ${zoom}: radii ${m.ra}+${m.rb} >= distance ${m.dist}`);
-      // Even at real grid spacing the biggest dots must not touch.
-      assert.ok(2 * m.big < m.spacing, `zoom ${zoom}: 2×${m.big} >= spacing ${m.spacing}`);
-      if (zoom === 9) assert.ok(m.big > 2 * m.small, `zoom 9: q0.95 r ${m.big} vs q0.04 r ${m.small}`);
-    }
+    const img = page.locator(".leaflet-field-pane img.field");
+    assert.equal(await img.count(), 1);
+    assert.match(await img.getAttribute("src"), /^data:image\/png;base64,/);
+    assert.equal(await page.locator("#btn-pts").count(), 0, "no dot toggle");
   },
 
-  async "initial view fits the whole dot field"(vp) {
+  async "explainer follows the tab"(vp) {
     const { page } = await open(vp);
     await waitDots(page);
-    const all = [...fixture("sunset.json").dots, ...fixture("aurora.json").dots];
-    const lats = all.map((d) => d[0]), lons = all.map((d) => d[1]);
-    const ext = [Math.min(...lats), Math.max(...lats), Math.min(...lons), Math.max(...lons)];
-    const got = await page.evaluate(([s, n, w, e]) => {
-      const map = window.skyMap, size = map.getContainer().getBoundingClientRect();
-      const sw = map.latLngToContainerPoint([s, w]), ne = map.latLngToContainerPoint([n, e]);
-      const nw = map.latLngToContainerPoint([n, w]), se = map.latLngToContainerPoint([s, e]);
-      return { w: size.width, h: size.height, mapSize: map.getSize(),
-        left: Math.min(sw.x, nw.x), right: Math.max(ne.x, se.x), top: Math.min(nw.y, ne.y),
-        bottom: Math.max(sw.y, se.y) };
-    }, ext);
-    const msg = JSON.stringify(got);
-    assert.equal(got.mapSize.x, Math.round(got.w), `Leaflet size is the container size: ${msg}`);
-    assert.equal(got.mapSize.y, Math.round(got.h), `Leaflet size is the container size: ${msg}`);
-    assert.ok(got.left >= 0 && got.right <= got.w, `dots inside left/right: ${msg}`);
-    assert.ok(got.top >= 0 && got.bottom <= got.h, `dots inside top/bottom: ${msg}`);
-    const ml = got.left, mr = got.w - got.right;
-    assert.ok(Math.abs(ml - mr) <= 0.25 * got.w, `margins ${ml} vs ${mr}: ${msg}`);
+    const how = page.locator(".site-footer .how");
+    assert.match(await how.textContent(), /Tap the map/);
+    await page.getByRole("tab", { name: "Aurora" }).click();
+    await page.waitForSelector('#map[data-tab="aurora"][data-dots]');
+    assert.match(await how.textContent(), /Look north/);
+    await page.getByRole("tab", { name: "Denali View" }).click();
+    await page.waitForSelector('#map[data-tab="denali"][data-dots]');
+    assert.match(await how.textContent(), /Tap the map/);
+    await page.getByRole("tab", { name: "Sunset" }).click();
+    await page.waitForSelector('#map[data-tab="sunset"][data-dots]');
+    assert.match(await how.textContent(), /Tap the map/);
+  },
+
+  async "starts near Anchorage and can zoom out to the whole area"(vp) {
+    const { page } = await open(vp);
+    await waitDots(page);
+    const got = await page.evaluate(() => {
+      const map = window.skyMap, c = map.getCenter();
+      const all = L.latLngBounds([59.4, -153.3], [64.1, -145.8]);
+      return { lat: c.lat, lng: c.lng, zoom: map.getZoom(), min: map.getMinZoom(), fits: map.getBoundsZoom(all) };
+    });
+    assert.ok(Math.abs(got.lat - 61.3) < 0.3 && Math.abs(got.lng + 149.8) < 0.5, JSON.stringify(got));
+    assert.ok(got.zoom >= 7.5, JSON.stringify(got));
+    assert.ok(got.min <= got.fits, `whole area reachable: ${JSON.stringify(got)}`);
+  },
+
+  async "sun line from the pin"(vp) {
+    const { page } = await open(vp);
+    await waitDots(page);
+    const head = page.locator(".sun-head");
+    // Sunset from Anchorage on 2026-11-03: about 4:5x PM toward the SW.
+    assert.match(await head.textContent(), /^Sunset 4:5\d PM · 2\d\d° (SW|SSW|WSW)$/);
+    assert.equal(await page.locator(".leaflet-pin-pane .pin").count(), 1);
+    await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    assert.equal(await page.locator(".hz").count(), 0, "the minute-by-minute ray replaces the fixed bands");
+    assert.equal(await page.locator("#sunbox").isVisible(), false, "the panel under the map replaces the box");
+    const before = await page.locator("#map").getAttribute("data-sun");
+    const pinBox = await page.locator(".leaflet-pin-pane .pin").boundingBox();
+    await page.mouse.move(pinBox.x + 13, pinBox.y + 13);
+    await page.mouse.down();
+    await page.mouse.move(pinBox.x + 13, pinBox.y - 120, { steps: 8 });
+    await page.mouse.up();
+    assert.notEqual(await page.locator("#map").getAttribute("data-sun"), before, "moving the pin moves the line");
+    await page.locator("#btn-sun").click();
+    assert.equal(await page.locator(".leaflet-pin-pane .pin").count(), 0);
+    await page.getByRole("tab", { name: "Aurora" }).click();
+    await page.waitForSelector('#map[data-tab="aurora"][data-dots]');
+    assert.equal(await page.locator("#sunbox").isVisible(), false, "no empty box on the aurora tab");
+  },
+
+  async "Denali View: line, hours and terrain"(vp) {
+    const { page, errors } = await open(vp);
+    await waitDots(page);
+    await page.getByRole("tab", { name: "Denali View" }).click();
+    await page.waitForSelector('#map[data-tab="denali"][data-dots="3"]');
+    // Hour 1 (clear everywhere) from downtown Anchorage: the mountain shows, 100 %.
+    assert.equal(await page.locator("#map").getAttribute("data-denali"), "100");
+    assert.match(await page.locator(".sun-head").textContent(), /^Denali: 100% chance · Tue 10 AM$/);
+    assert.match(await page.locator("#sunbox").textContent(), /2\d\d km · 3\d\d° (N|NNW|NW) · top [\d,]+ m visible/);
+    assert.equal(await page.locator("#btn-sun span").textContent(), "Denali line");
+    assert.equal(await page.locator(".denali-mark").count(), 1);
+    assert.deepEqual(await page.locator("#key-ticks span").allTextContents(),
+      ["Hills in the way", "0%: cloud in the way", "50%", "100%: clear view"]);
+    // Hours: three chips, the day named once.
+    const chips = page.locator("#hours .hour");
+    assert.equal(await chips.count(), 3);
+    assert.deepEqual(await chips.allTextContents(), ["Tue10 AM", "11 AM", "12 PM"]);
+    await chips.nth(1).click();   // overcast hour
+    await page.waitForFunction(() => document.querySelector("#map").dataset.denali === "0");
+    assert.match(await page.locator("#sunbox").textContent(), /Best: Tue 10 AM \(100%\)/);
+    // Seward: hills in the way.
+    await page.evaluate(() => {
+      const map = window.skyMap; let pinLayer = null;
+      map.eachLayer((l) => { if (l.options && l.options.pane === "pin") pinLayer = l; });
+      pinLayer.setLatLng([60.10, -149.44]); pinLayer.fire("drag");
+    });
+    await page.waitForFunction(() => document.querySelector("#map").dataset.denali === "hidden");
+    assert.match(await page.locator(".sun-head").textContent(), /^Hills hide Denali from here/);
+    // Tapping the map gives the % there.
+    await page.evaluate(() => window.skyMap.setView([61.2181, -149.9003], 8, { animate: false }));
+    const box = await page.locator("#map").boundingBox();
+    const pt = await page.evaluate(() => window.skyMap.latLngToContainerPoint([61.30, -150.2]));
+    await page.mouse.click(box.x + pt.x, box.y + pt.y);
+    await page.locator(".leaflet-popup-content").waitFor({ timeout: 3000 });
+    assert.match(await page.locator(".leaflet-popup-content").innerText(), /Denali: \d+% chance|Hills hide Denali/);
+    // Back to a sky tab: hours hidden, sun line back.
+    await page.getByRole("tab", { name: "Sunset" }).click();
+    await page.waitForSelector('#map[data-tab="sunset"][data-dots]');
+    assert.equal(await page.locator("#hours").isVisible(), false);
+    assert.equal(await page.locator("#btn-sun span").textContent(), "Sun line");
+    assert.deepEqual(errors, []);
+  },
+
+  async "light check: minute by minute from the pin"(vp) {
+    // A low bank more than ~100 km SW of Anchorage; nothing else.
+    const bank = (lat, lon, layer) => (layer === "low" && lon < -151.2 ? 100 : 0);
+    const { page, errors } = await open(vp, { meteo: bank });
+    await waitDots(page);
+    await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    // 10 min before sunset the sun is low: the ray stays under 2 km out past 100 km and hits the bank.
+    assert.equal(await page.locator("#map").getAttribute("data-verdict"), "blocked:low");
+    assert.match(await page.locator("#light-verdict").textContent(), /^4:4\d PMBlocked by low clouds \d+ km away$/);
+    assert.ok((await page.locator("#light-bar i").count()) > 140, "90 min before sunset until dark");
+    assert.ok(await page.locator(".ray-label").count() === 1, "cross at the bank");
+    // 90 min before sunset the sun is high enough to clear it.
+    await page.locator("#light-slider").fill("0");
+    assert.equal(await page.locator("#map").getAttribute("data-verdict"), "clear");
+    assert.match(await page.locator("#light-verdict").textContent(), /Nothing blocking$/);
+    assert.ok((await page.locator("#light-bar i.clear").count()) > 10, "some minutes of light");
+    // Details: sunset time, last light, rings, one button per model plus Auto.
+    await page.locator("#light-more").click();
+    assert.match(await page.locator("#light-info").textContent(), /^Sunset 4:5\d PM · last light \d+:\d\d PM · \d+ min of light/);
+    assert.match(await page.locator("#light-rings").textContent(), /Low 0–\d+ km/);
+    assert.deepEqual((await page.locator("#light-models .model b").allTextContents()).map((t) => t.trim()),
+      ["Auto", "European", "US", "German"]);
+    await page.locator("#light-models .model").nth(2).click();
+    assert.equal(await page.locator("#light-models .model").nth(2).getAttribute("aria-pressed"), "true");
+    // Not on the aurora tab.
+    await page.getByRole("tab", { name: "Aurora" }).click();
+    await page.waitForSelector('#map[data-tab="aurora"][data-dots]');
+    assert.equal(await page.locator("#light").isVisible(), false);
+    assert.deepEqual(errors, []);
+  },
+
+  async "section view and hills"(vp) {
+    // A 2500 m range 40-60 km SW of Anchorage (roughly toward the sunset).
+    const km = (lat, lon) => Math.hypot((lat - 61.2181) * 111, (lon + 149.9003) * 111 * Math.cos(61.2 * Math.PI / 180));
+    const ridge = (lat, lon) => (lat < 61.2 && lon < -149.9 && km(lat, lon) > 40 && km(lat, lon) < 60 ? 2500 : 30);
+    const { page, errors } = await open(vp, { elevation: ridge });
+    await waitDots(page);
+    await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    // 10 min before sunset: behind the hills, ~40 km out.
+    assert.equal(await page.locator("#map").getAttribute("data-verdict"), "hills:hills");
+    assert.match(await page.locator("#light-verdict").textContent(), /Behind hills (3\d|4\d) km away$/);
+    assert.ok((await page.locator("#light-bar i.hills").count()) > 5);
+    // An hour and a half before, the sun is above them.
+    await page.locator("#light-slider").fill("0");
+    assert.equal(await page.locator("#map").getAttribute("data-verdict"), "clear");
+    // Section: opens, draws, follows the slider.
+    assert.equal(await page.locator("#section-wrap").isVisible(), false);
+    await page.locator("#light-section-btn").click();
+    await page.waitForSelector("#section[data-drawn]");
+    const first = await page.locator("#section").getAttribute("data-drawn");
+    await page.locator("#light-slider").fill("60");
+    assert.notEqual(await page.locator("#section").getAttribute("data-drawn"), first);
+    assert.match(await page.locator("#section-caption").textContent(), /^\d+° [NSEW]+ · heights ×\d+/);
+    const ink = await page.locator("#section").evaluate((c) => {
+      const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data; let n = 0;
+      for (let i = 0; i < d.length; i += 4) if (d[i] > 200 && d[i + 1] > 150 && d[i + 2] < 160) n++;   // the yellow ray
+      return n;
+    });
+    assert.ok(ink > 50, `ray drawn (${ink} px)`);
+    assert.deepEqual(errors, []);
+  },
+
+  async "an older cached page layout still draws the lines"(vp) {
+    // After an update a phone may briefly pair the new script with an older page: no light panel,
+    // no line toggle, no hour picker. The pin, the sun line and the Denali line must still appear.
+    const context = await browser.newContext({ viewport: vp });
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e));
+    await serve(page);
+    await page.route(`${ORIGIN}/`, async (route) => {
+      let html = readFileSync(join(SITE, "index.html"), "utf8");
+      html = html.replace(/<section id="light"[\s\S]*?<\/section>/, "")
+        .replace(/<button class="ctl" id="btn-sun"[\s\S]*?<\/button>/, "")
+        .replace(/<div id="hours"[^>]*><\/div>/, "");
+      return route.fulfill({ status: 200, contentType: "text/html", body: html });
+    });
+    await page.goto(`${ORIGIN}/`);
+    await waitDots(page);
+    assert.equal(await page.locator(".leaflet-pin-pane .pin").count(), 1, "sun pin");
+    assert.ok(await page.locator("#map").getAttribute("data-sun"), "sun line drawn");
+    await page.getByRole("tab", { name: "Denali View" }).click();
+    await page.waitForSelector('#map[data-tab="denali"][data-dots]');
+    await page.waitForSelector("#map[data-denali]");
+    assert.equal(await page.locator(".denali-mark").count(), 1, "Denali line");
+    assert.deepEqual(errors, []);
+  },
+
+  async "light check: download failure says so"(vp) {
+    const { page } = await open(vp, { meteoStatus: 500 });
+    await waitDots(page);
+    await page.waitForSelector('#map[data-light="error"]', { timeout: 10000 });
+    assert.match(await page.locator("#light-verdict").textContent(), /Couldn't load the forecast/);
+  },
+
+  async "aurora tab: live Kp, Bz and solar wind"(vp) {
+    const { page, errors } = await open(vp);
+    await waitDots(page);
+    assert.equal(await page.locator("#space").isVisible(), false, "only on the aurora tab");
+    await page.getByRole("tab", { name: "Aurora" }).click();
+    await page.waitForSelector("#map[data-space]");
+    const text = await page.locator("#space").innerText();
+    assert.match(text, /4\.3\s+Kp now · 2 min ago/);
+    assert.match(text, /-7\.0 nT\s+Bz south/);
+    assert.match(text, /540 km\/s\s+Solar wind/);
+    assert.match(text, /Kp forecast: 3\.\d/);
+    assert.equal(await page.locator(".sw-item.good").count(), 3);
+    await page.getByRole("tab", { name: "Sunset" }).click();
+    await page.waitForSelector('#map[data-tab="sunset"][data-dots]');
+    assert.equal(await page.locator("#space").isVisible(), false);
+    assert.deepEqual(errors, []);
+  },
+
+  async "tapping the map moves the pin and its line"(vp) {
+    const { page } = await open(vp);
+    await waitDots(page);
+    await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    const before = await page.locator("#map").getAttribute("data-sun");
+    const box = await page.locator("#map").boundingBox();
+    const tap = { x: box.width * 0.3, y: box.height * 0.3 };
+    const want = await page.evaluate(([x, y]) => window.skyMap.containerPointToLatLng([x, y]), [tap.x, tap.y]);
+    await page.mouse.click(box.x + tap.x, box.y + tap.y);
+    await page.waitForFunction((b) => document.querySelector("#map").dataset.sun !== b, before, { polling: 100 });
+    const got = await page.evaluate(() => { let p = null; window.skyMap.eachLayer((l) => { if (l.options && l.options.pane === "pin") p = l.getLatLng(); }); return p; });
+    assert.ok(Math.abs(got.lat - want.lat) < 0.01 && Math.abs(got.lng - want.lng) < 0.01, `pin at the tap: ${JSON.stringify(got)} vs ${JSON.stringify(want)}`);
+    await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    // Denali View: tap Seward, where hills hide the mountain.
+    await page.getByRole("tab", { name: "Denali View" }).click();
+    await page.waitForSelector("#map[data-denali]");
+    await page.evaluate(() => window.skyMap.setView([59.9, -149.44], 8, { animate: false }));
+    const pt = await page.evaluate(() => window.skyMap.latLngToContainerPoint([60.1, -149.44]));
+    const box2 = await page.locator("#map").boundingBox();   // the hour row above the map moves it down
+    await page.mouse.click(box2.x + pt.x, box2.y + pt.y);
+    await page.waitForFunction(() => document.querySelector("#map").dataset.denali === "hidden");
+  },
+
+  async "after sunset: afterglow, twilight, then dark"(vp) {
+    const { page } = await open(vp, { meteo: (lat, lon, layer) => (layer === "high" ? 100 : 0) });
+    await waitDots(page);
+    await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    assert.ok((await page.locator("#light-bar i.afterglow").count()) > 10, "high cloud lit after sunset");
+    assert.ok((await page.locator("#light-bar i.dark").count()) >= 1, "runs until dark");
+    const n = await page.locator("#light-bar i").count();
+    await page.locator("#light-slider").fill(String(n - 1));
+    assert.equal(await page.locator("#map").getAttribute("data-verdict"), "dark");
+    await page.locator("#light-slider").fill("100");   // ~10 min after sunset
+    assert.match(await page.locator("#light-verdict").textContent(), /Afterglow: high clouds (overhead|\d+–\d+ km toward the sun) still in sunlight/);
+    await page.locator("#light-more").click();
+    assert.match(await page.locator("#light-info").textContent(), /afterglow until \d+:\d\d PM · dark at \d+:\d\d PM/);
+    await page.locator("#light-section-btn").click();
+    await page.waitForSelector("#section[data-drawn]");
+    assert.match(await page.locator("#section-caption").textContent(), /^\d+° \w+ · heights/);
+  },
+
+  async "units: miles and feet by default, metric on a tap, remembered"(vp) {
+    const bank = (lat, lon, layer) => (layer === "low" && lon < -151.2 ? 100 : 0);
+    const { page } = await open(vp, { imperial: true, meteo: bank });
+    await waitDots(page);
+    await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    assert.equal(await page.locator("#units-label").textContent(), "mi / ft");
+    assert.match(await page.locator("#light-verdict").textContent(), /Blocked by low clouds \d+ mi away$/);
+    await page.locator("#btn-units").click();
+    assert.equal(await page.locator("#units-label").textContent(), "km / m");
+    assert.match(await page.locator("#light-verdict").textContent(), /Blocked by low clouds \d+ km away$/);
+    await page.reload();
+    await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    assert.equal(await page.locator("#units-label").textContent(), "km / m", "remembered");
+    await page.getByRole("tab", { name: "Denali View" }).click();
+    await page.waitForSelector("#map[data-denali]");
+    assert.match(await page.locator("#sunbox").textContent(), /\d+ km · \d+° \w+ · top [\d,]+ m visible/);
+    await page.locator("#btn-units").click();
+    assert.match(await page.locator("#sunbox").textContent(), /\d+ mi · \d+° \w+ · top [\d,]+ ft visible/);
+  },
+
+  async "panorama: skyline, peaks and the sun"(vp) {
+    const { page, errors } = await open(vp);
+    await waitDots(page);
+    await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    await page.locator("#light-pano-btn").click();
+    await page.waitForSelector("#pano[data-drawn]", { timeout: 10000 });
+    assert.match(await page.locator("#pano-caption").textContent(), /^\d+° \w+ · /);
+    // Facing the sun (SW) from Anchorage: Spurr and the Alaska Range are in view.
+    assert.ok(+(await page.locator("#pano").getAttribute("data-peaks")) > 5, "peaks visible from Anchorage");
+    const facing = async () => +(/^(\d+)°/.exec(await page.locator("#pano-caption").textContent())[1]);
+    const a0 = await facing();
+    await page.locator("#pano").scrollIntoViewIfNeeded();
+    const box = await page.locator("#pano").boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width / 2 + 120, box.y + box.height / 2, { steps: 6 });
+    await page.mouse.up();
+    assert.notEqual(await facing(), a0, "dragging turns the view");
+    await page.locator("#pano-sun").click();
+    assert.equal(await facing(), a0, "☀ faces the sun again");
+    const ink = await page.locator("#pano").evaluate((c) => {
+      const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data; let ridge = 0;
+      for (let i = 0; i < d.length; i += 4) if (d[i] > 110 && d[i + 1] > 120 && d[i + 2] > 150 && Math.abs(d[i] - d[i + 1]) < 40) ridge++;
+      return ridge;
+    });
+    assert.ok(ink > 200, `ridge lines drawn (${ink} px)`);
+    assert.deepEqual(errors, []);
+  },
+
+  async "panorama: alpenglow on sunlit ridges, and full screen"(vp) {
+    const { page, errors } = await open(vp);
+    await waitDots(page);
+    await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    await page.locator("#light-pano-btn").click();
+    await page.waitForSelector("#pano[data-drawn]", { timeout: 10000 });
+    const glow = async () => +(await page.locator("#pano").getAttribute("data-glow"));
+    // face east toward the Chugach (sunlit summits at sunset), around sunset
+    await page.locator("#light-slider").fill("92");
+    await page.locator("#pano-in").click();
+    const box0 = await page.locator("#pano").boundingBox();
+    await page.locator("#pano").scrollIntoViewIfNeeded();
+    const box = await page.locator("#pano").boundingBox();
+    // turn round ~180° by dragging (several drags)
+    for (let k = 0; k < 6; k++) {
+      await page.mouse.move(box.x + box.width * 0.9, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(box.x + box.width * 0.1, box.y + box.height / 2, { steps: 4 });
+      await page.mouse.up();
+    }
+    let lit = 0;
+    for (let k = 0; k < 18 && !lit; k++) {   // look around until some ridge is lit
+      lit = await glow();
+      if (!lit) {
+        await page.mouse.move(box.x + box.width * 0.8, box.y + box.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(box.x + box.width * 0.2, box.y + box.height / 2, { steps: 3 });
+        await page.mouse.up();
+      }
+    }
+    assert.ok(lit > 0, "some ridges in alpenglow around sunset");
+    assert.match(await page.locator("#pano-caption").textContent(), /alpenglow/);
+    // dark: no alpenglow anywhere
+    const n = await page.locator("#light-bar i").count();
+    await page.locator("#light-slider").fill(String(n - 1));
+    assert.equal(await glow(), 0);
+    // full screen: the panel fills the window, the skyline grows, the slider stays
+    await page.locator("#pano-full").click();
+    await page.waitForFunction(() => document.querySelector("#light").classList.contains("pano-full"));
+    const full = await page.locator("#pano").boundingBox();
+    assert.ok(full.height > box0.height * 1.5, `taller: ${full.height} vs ${box0.height}`);
+    assert.equal(await page.locator("#light-slider").isVisible(), true);
+    assert.equal(await page.locator("#light-verdict").isVisible(), true);
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector("#light").classList.contains("pano-full"));
+    assert.deepEqual(errors, []);
+  },
+
+  async "moon card: phase, position, rise/set, next phases"(vp) {
+    const { page, errors } = await open(vp);
+    await waitDots(page);
+    await page.waitForSelector("#map[data-moon]");
+    const card = page.locator("#moon");
+    assert.equal(await card.isVisible(), true);
+    // 2026-11-04 01:51 UTC (fixture sunset): a waning crescent (last quarter Nov 1, new moon Nov 9)
+    assert.match(await page.locator("#moon-name").textContent(), /^Waning crescent · 2\d% lit$/);
+    assert.match(await page.locator("#moon-at").textContent(), /^Sunset Tue 4:51 PM: (\d+° up [NSEW]+|below the horizon)$/);
+    assert.match(await page.locator("#moon-rs").textContent(), /^Tue: (Rises \d+:\d\d [AP]M|No moonrise) · (sets \d+:\d\d [AP]M|no moonset)$/);
+    const next = await page.locator("#moon-next b").allTextContents();
+    assert.equal(next.length, 2);
+    next.forEach((n) => assert.ok(["First quarter", "Full moon", "Last quarter", "New moon"].includes(n), n));
+    const iconInk = await page.locator("#moon-icon").evaluate((c) => {
+      const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data; let n = 0;
+      for (let i = 0; i < d.length; i += 4) if (d[i] > 220 && d[i + 1] > 210) n++;
+      return n;
+    });
+    assert.ok(iconInk > 100, "lit part of the moon drawn");
+    await page.getByRole("tab", { name: "Aurora" }).click();
+    await page.waitForSelector('#map[data-tab="aurora"][data-dots]');
+    assert.match(await page.locator("#moon-note").textContent(), /moon/i);
+    assert.deepEqual(errors, []);
+  },
+
+  async "aurora: dark-sky tonight bar and night lights"(vp) {
+    const { page, errors } = await open(vp);
+    await waitDots(page);
+    assert.equal(await page.locator("#map").getAttribute("data-lights"), "false", "no lights layer on sunset by default");
+    assert.equal(await page.locator("#dark-wrap").isVisible(), false);
+    await page.getByRole("tab", { name: "Aurora" }).click();
+    await page.waitForSelector('#map[data-tab="aurora"][data-dots]');
+    await page.waitForSelector("#map[data-dark]");
+    assert.equal(await page.locator("#map").getAttribute("data-lights"), "true", "lights on for the aurora");
+    assert.match(await page.locator(".leaflet-control-attribution").textContent(), /NASA/, "credited while shown");
+    assert.ok(await page.locator(".leaflet-lights-pane img, .leaflet-lights-pane .leaflet-tile-container").count() >= 1, "tiles requested");
+    assert.equal(await page.locator("#dark-wrap").isVisible(), true);
+    assert.ok((await page.locator("#dark-bar i").count()) > 100, "dusk to dawn in 5-minute steps");
+    // Nov 3-4: waning crescent (~25% lit) - a mostly dark night
+    assert.match(await page.locator("#dark-text").textContent(), /^Darkest: \d+:\d\d [AP]M–\d+:\d\d [AP]M/);
+    assert.ok((await page.locator("#dark-bar i.dark").count()) > 30);
+    assert.match(await page.locator("#moon-rs").textContent(), /^Tonight: (Moon (up|down) at dusk( · (rises|sets) \d+:\d\d [AP]M)*|Moon (up|down) all night)$/);
+    assert.match(await page.locator("#dark-start").textContent(), /PM$/);
+    assert.match(await page.locator("#dark-end").textContent(), /AM$/);
+    // the viewer can turn the lights off; remembered for night tabs only
+    await page.locator("#btn-lights").click();
+    assert.equal(await page.locator("#map").getAttribute("data-lights"), "false");
+    await page.getByRole("tab", { name: "Sunset" }).click();
+    await page.waitForSelector('#map[data-tab="sunset"][data-dots]');
+    assert.equal(await page.locator("#map").getAttribute("data-lights"), "false");
+    await page.getByRole("tab", { name: "Aurora" }).click();
+    await page.waitForSelector('#map[data-tab="aurora"][data-dots]');
+    assert.equal(await page.locator("#map").getAttribute("data-lights"), "false", "the off choice is remembered");
+    assert.deepEqual(errors, []);
+  },
+
+  async "panorama shows the moon"(vp) {
+    const { page } = await open(vp);
+    await waitDots(page);
+    await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    await page.locator("#light-pano-btn").click();
+    await page.waitForSelector("#pano[data-drawn]", { timeout: 10000 });
+    assert.match(await page.locator("#pano").getAttribute("data-moon"), /^\d+,-?\d+$/);
+  },
+
+  async "panorama compass mode follows the phone"(vp) {
+    const { page, errors } = await open(vp);
+    await waitDots(page);
+    await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    await page.locator("#light-pano-btn").click();
+    await page.waitForSelector("#pano[data-drawn]", { timeout: 10000 });
+    const facing = async () => +(/^(\d+)°/.exec(await page.locator("#pano-caption").textContent())[1]);
+    await page.locator("#pano-compass").click();
+    assert.equal(await page.locator("#pano-compass").getAttribute("aria-pressed"), "true");
+    // Phone held upright (beta 90), magnetic heading 270 (W): true heading ≈ 270 + 14° declination.
+    const send = (alpha) => page.evaluate((a) => {
+      const e = new Event("deviceorientationabsolute");
+      Object.assign(e, { absolute: true, alpha: a, beta: 90, gamma: 0 });
+      window.dispatchEvent(e);
+    }, alpha);
+    await send(90);
+    await page.waitForFunction(() => /^28\d°/.test(document.querySelector("#pano-caption").textContent));
+    assert.ok(Math.abs((await facing()) - 284) <= 2, String(await facing()));
+    assert.match(await page.locator("#pano-caption").textContent(), /compass on/);
+    // Turn to magnetic north-east (alpha 315 → heading 45): the view swings round smoothly.
+    for (let i = 0; i < 25; i++) await send(315);
+    await page.waitForFunction(() => { const m = /^(\d+)°/.exec(document.querySelector("#pano-caption").textContent); return m && Math.abs(+m[1] - 59) <= 3; });
+    await page.locator("#pano-compass").click();
+    assert.equal(await page.locator("#pano-compass").getAttribute("aria-pressed"), "false");
+    assert.deepEqual(errors, []);
+  },
+
+  async "panorama compass mode explains when there is no compass"(vp) {
+    const { page } = await open(vp);
+    await waitDots(page);
+    await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    await page.locator("#light-pano-btn").click();
+    await page.waitForSelector("#pano[data-drawn]", { timeout: 10000 });
+    await page.locator("#pano-compass").click();
+    await page.waitForFunction(() => /No compass/.test(document.querySelector("#pano-caption").textContent), null, { timeout: 6000 });
+    assert.equal(await page.locator("#pano-compass").getAttribute("aria-pressed"), "false");
+  },
+
+  async "rain at your spot: strip, verdict and details"(vp) {
+    // Rain everywhere from 02:00 UTC (5 PM AKST on Nov 3), 1.5 mm/h; dry before (hours are blended).
+    const wet = (lat, lon, layer, m, t) => (layer === "rain" ? (t >= "2026-11-04T02:00" ? 1.5 : 0) : 0);
+    const { page, errors } = await open(vp, { meteo: wet });
+    await waitDots(page);
+    await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    assert.equal(await page.locator("#rain-bar").isVisible(), true);
+    assert.ok((await page.locator('#rain-bar i[style*="background"]').count()) > 20, "rainy minutes marked");
+    // default minute is 10 min before sunset (~4:41 PM): raining
+    assert.match(await page.locator("#light-verdict").textContent(), / · light rain$/);
+    await page.locator("#light-slider").fill("0");   // 3:21 PM: dry
+    assert.doesNotMatch(await page.locator("#light-verdict").textContent(), /rain/);
+    await page.locator("#light-more").click();
+    assert.match(await page.locator("#light-info").textContent(), /rain from 4:0\d PM/);
+    assert.deepEqual(errors, []);
+  },
+
+  async "panel sizes: minimal, standard, extended, remembered"(vp) {
+    const { page } = await open(vp);
+    await waitDots(page);
+    await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    const label = page.locator("#light-size-label");
+    assert.equal(await label.textContent(), "Standard");
+    assert.equal(await page.locator("#light-bar").isVisible(), true);
+    assert.equal(await page.locator("#light-details").isVisible(), false);
+    await page.locator("#light-size").click();
+    assert.equal(await label.textContent(), "Extended");
+    assert.equal(await page.locator("#light-details").isVisible(), true);
+    await page.locator("#light-size").click();
+    assert.equal(await label.textContent(), "Minimal");
+    assert.equal(await page.locator("#light-bar").isVisible(), false);
+    assert.equal(await page.locator("#light-section-btn").isVisible(), false);
+    assert.equal(await page.locator("#light-slider").isVisible(), true, "the slider stays");
+    assert.equal(await page.locator("#light-verdict").isVisible(), true);
+    const mapMin = (await page.locator("#map").boundingBox()).height;
+    await page.reload();
+    await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    assert.equal(await label.textContent(), "Minimal", "remembered");
+    // swipe up on the handle: bigger
+    await page.locator("#light-size").scrollIntoViewIfNeeded();
+    const h = await page.locator("#light-size").boundingBox();
+    await page.mouse.move(h.x + h.width / 2, h.y + h.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(h.x + h.width / 2, h.y - 40, { steps: 5 });
+    await page.mouse.up();
+    assert.equal(await label.textContent(), "Standard");
+    assert.ok((await page.locator("#map").boundingBox()).height <= mapMin + 1, "minimal leaves the map at least as big");
+    // Details button goes to extended and back
+    await page.locator("#light-more").click();
+    assert.equal(await label.textContent(), "Extended");
+    await page.locator("#light-more").click();
+    assert.equal(await label.textContent(), "Standard");
+  },
+
+  async "send a sky photo: the upload link opens in a new tab"(vp) {
+    const { page } = await open(vp);
+    await waitDots(page);
+    const link = page.getByRole("link", { name: "Send a sky photo" });
+    assert.equal(await link.isVisible(), true);
+    assert.equal(await link.getAttribute("href"), "https://www.dropbox.com/request/w9qyfhhkx9bqnb2c4g07");
+    assert.equal(await link.getAttribute("target"), "_blank");
+  },
+
+  async "send a sky photo: the form sends the photo with the pin's place"(vp) {
+    const sent = [];
+    const { page } = await open(vp, { index: { ...freshIndex(), photo_upload: "https://upload.test/photo" } });
+    await page.route("https://upload.test/photo", (r) => {
+      sent.push(r.request().postDataBuffer().toString("latin1"));
+      r.fulfill({ status: 200, contentType: "application/json", headers: { "Access-Control-Allow-Origin": "*" }, body: '{"ok":true}' });
+    });
+    await waitDots(page);
+    assert.equal(await page.locator("#photo-hint").isVisible(), false, "no Dropbox-app hint when the form is used");
+    await page.getByRole("link", { name: "Send a sky photo" }).click();
+    const dlg = page.getByRole("dialog", { name: "Send a sky photo" });
+    await dlg.waitFor();
+    await dlg.getByRole("button", { name: "Send" }).click();
+    assert.match(await page.locator("#pf-status").textContent(), /Choose a photo/);
+    await page.locator("#pf-files").setInputFiles([{ name: "sky.jpg", mimeType: "image/jpeg", buffer: Buffer.from([0xff, 0xd8, 0xff, 0xd9]) }]);
+    await page.locator("#pf-name").fill("Liz");
+    await dlg.getByRole("button", { name: "Send" }).click();
+    await page.waitForFunction(() => /Thank you/.test(document.getElementById("pf-status").textContent));
+    assert.equal(sent.length, 1);
+    const pinAt = await page.locator("#pf-pin-text").textContent();
+    const [, lat, lon] = /\((-?[\d.]+), (-?[\d.]+)\)/.exec(pinAt);
+    const field = (n) => (new RegExp(`name="${n}"\\r\\n\\r\\n([^\\r]*)`).exec(sent[0]) || [])[1];
+    assert.equal((+field("lat")).toFixed(3), lat);
+    assert.equal((+field("lon")).toFixed(3), lon);
+    assert.equal(field("place"), "pin");
+    assert.equal(field("name"), "Liz");
+    assert.match(sent[0], /filename="sky.jpg"/);
+  },
+
+  async "send a sky photo: without the upload service, the link explains how to keep the location"(vp) {
+    const { page } = await open(vp);
+    await waitDots(page);
+    assert.match(await page.locator("#photo-hint").textContent(), /Dropbox app/);
+    assert.equal(await page.locator("#photo-dlg").isVisible(), false);
+  },
+
+  async "pro off (as now): everything free, Open-Meteo direct, OpenStreetMap detail"(vp) {
+    const proLog = [];
+    const { page } = await open(vp, { proLog });
+    await waitDots(page);
+    await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    assert.equal(await page.locator("#light-pro").isVisible(), false);
+    assert.equal(await page.locator("#pro-link").isVisible(), false);
+    assert.deepEqual(proLog, [], "no Pro server calls");
+    assert.match(await page.locator(".leaflet-control-attribution").textContent(), /OpenStreetMap/);
+  },
+
+  async "pro on, no licence: the light check is offered, not run; free maps unchanged; no OSM tiles"(vp) {
+    const proLog = [], meteoCalls = [];
+    const { page, context, errors } = await open(vp, { index: proIndex(), proLog });
+    page.on("request", (r) => { if (/open-meteo/.test(r.url())) meteoCalls.push(r.url()); });
+    await waitDots(page);
+    await page.waitForSelector('#map[data-light="locked"]', { timeout: 10000 });
+    assert.equal(await page.locator("#light-pro").isVisible(), true);
+    assert.match(await page.locator("#light-pro").innerText(), /Will the light reach you\?/);
+    assert.equal(await page.getByRole("link", { name: "Start free trial" }).getAttribute("href"), "pro.html");
+    assert.equal(await page.locator("#light-slider").isVisible(), false);
+    assert.equal(await page.locator("#light-pano-btn").isVisible(), false);
+    assert.equal(await page.locator(".leaflet-pin-pane .pin").count(), 1, "the free sun line and pin stay");
+    assert.deepEqual(meteoCalls, [], "no forecast calls for locked users");
+    assert.equal(await page.locator("#pro-link").isVisible(), true);
+    assert.doesNotMatch(await page.locator(".leaflet-control-attribution").textContent(), /OpenStreetMap/);
+    await page.evaluate(() => window.skyMap.setZoom(10, { animate: false }));
+    assert.ok(await page.locator(".town").count() > 0, "our own labels stay at close zoom without tiles");
+    assert.deepEqual(errors, []);
+  },
+
+  async "pro on, active licence: the light check runs through the Pro server with the key"(vp) {
+    const proLog = [], meteoDirect = [];
+    const { page, errors } = await open(vp, { index: proIndex(), proLog,
+      init: () => { localStorage.setItem("skymap.units", "metric");
+                    localStorage.setItem("skyfire.pro.key", "sf_0123456789abcdef0123456789abcdef_AAAAAAAAAAAAAAAAAAAAAA");
+                    localStorage.setItem("skyfire.pro.status", JSON.stringify({ active: true, status: "active", checked: Date.now() })); } });
+    page.on("request", (r) => { if (/api\.open-meteo\.com/.test(r.url())) meteoDirect.push(r.url()); });
+    await waitDots(page);
+    await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    assert.equal(await page.locator("#light-pro").isVisible(), false);
+    assert.ok(proLog.some((l) => l === "GET /forecast auth"), proLog.join(" | "));
+    assert.deepEqual(meteoDirect, [], "never Open-Meteo directly when Pro is on");
+    assert.deepEqual(errors, []);
+  },
+
+  async "pro on, expired licence: locked again"(vp) {
+    const { page } = await open(vp, { index: proIndex(), proStatus: "canceled",
+      init: () => { localStorage.setItem("skyfire.pro.key", "sf_0123456789abcdef0123456789abcdef_AAAAAAAAAAAAAAAAAAAAAA");
+                    localStorage.setItem("skyfire.pro.status", JSON.stringify({ active: true, status: "active", checked: 0 })); } });
+    await waitDots(page);
+    await page.waitForSelector('#map[data-light="locked"]', { timeout: 10000 });
+  },
+
+  async "full screen fills the window"(vp) {
+    const { page } = await open(vp);
+    await waitDots(page);
+    await page.locator("#btn-full").click();
+    await page.waitForFunction(() => document.body.classList.contains("full"));
+    assert.equal(await page.locator(".site-header").isVisible(), false);
+    const box = await page.locator("#map").boundingBox();
+    assert.ok(box.height > vp.height * 0.6, `map height ${box.height}`);   // the light-check panel and colour key stay below it
+    assert.equal(await page.locator("#light-size-label").textContent(), "Minimal", "panel shrinks for full screen");
+    await page.locator("#btn-full").click();
+    await page.waitForFunction(() => !document.body.classList.contains("full"));
+    assert.equal(await page.locator("#light-size-label").textContent(), "Standard", "and comes back after");
+    assert.equal(await page.locator(".site-header").isVisible(), true);
   },
 
   async "no horizontal scroll"(vp) {
@@ -327,6 +959,98 @@ const cases = {
 };
 
 const once = {
+  async "pro page: coming soon when off; plans, checkout, activation and restore when on"() {
+    let ctx = await browser.newContext({ viewport: PHONE }), page = await ctx.newPage();
+    await serve(page);
+    await page.goto(`${ORIGIN}/pro.html`);
+    await page.locator("#soon").waitFor({ state: "visible" });
+    await ctx.close();
+    ctx = await browser.newContext({ viewport: PHONE }); page = await ctx.newPage();
+    const errors = []; page.on("pageerror", (e) => errors.push(e));
+    await serve(page, { index: proIndex() });
+    await page.goto(`${ORIGIN}/pro.html`);
+    await page.locator("#buy").waitFor({ state: "visible" });
+    assert.equal(await page.locator("#p-month").textContent(), "$4.99");
+    assert.match(await page.locator("#trial").textContent(), /7-day free trial/);
+    await page.locator('.plan[data-plan="year"]').click();             // fake checkout returns straight to activation
+    await page.locator("#mine").waitFor({ state: "visible", timeout: 5000 });
+    assert.match(await page.locator("#msg").textContent(), /You're all set/);
+    assert.equal(await page.locator("#mine-key").textContent(), PRO_KEY);
+    assert.match(await page.locator("#mine-status").textContent(), /Free trial/);
+    assert.equal(await page.evaluate(() => localStorage.getItem("skyfire.pro.key")), PRO_KEY);
+    await page.locator("#forget").click();
+    assert.equal(await page.evaluate(() => localStorage.getItem("skyfire.pro.key")), null);
+    await page.fill("#r-email", "photo@example.com"); await page.fill("#r-key", "sf_wrong");
+    await page.locator('#restore-form button[type="submit"]').click();
+    await page.waitForFunction(() => /don't match/.test(document.querySelector("#msg").textContent));
+    await page.fill("#r-key", PRO_KEY);
+    await page.locator('#restore-form button[type="submit"]').click();
+    await page.waitForFunction(() => /SkyFire Pro is on for this device/.test(document.querySelector("#msg").textContent));
+    assert.deepEqual(errors, []);
+    for (const f of ["terms.html", "privacy.html"]) assert.equal(await page.evaluate(async (u) => (await fetch(u)).status, f), 200);
+    await ctx.close();
+  },
+  async "installable app manifest"() {
+    const { page } = await open(PHONE);
+    await waitDots(page);
+    const href = await page.locator('link[rel="manifest"]').getAttribute("href");
+    const m = await page.evaluate(async (h) => (await fetch(h)).json(), href);
+    assert.equal(m.name, "SkyFire");
+    assert.equal(m.display, "standalone");
+    assert.equal(m.start_url, "./");
+    const sizes = m.icons.map((i) => i.sizes + ":" + i.purpose);
+    assert.ok(sizes.includes("192x192:any") && sizes.includes("512x512:any") && sizes.includes("512x512:maskable"), sizes);
+    for (const icon of m.icons) {
+      const res = await page.evaluate(async (src) => (await fetch(src)).status, icon.src);
+      assert.equal(res, 200, icon.src);
+    }
+    for (const f of ["sw.js", "icons/apple-touch-icon.png", "icons/favicon-32.png"]) {
+      assert.equal(await page.evaluate(async (src) => (await fetch(src)).status, f), 200, f);
+    }
+    assert.equal(await page.locator("#btn-install").isVisible(), false, "no install button on a computer until the browser offers it");
+  },
+  async "install page picks the right steps for each device"() {
+    const devices = [
+      ["Mozilla/5.0 (Linux; Android 15; SM-S908U) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36", "#android", /Install app/],
+      ["Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1", "#ios", /Add to Home Screen/],
+      ["Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36", "#desktop", /Scan this/],
+    ];
+    for (const [ua, id, text] of devices) {
+      const context = await browser.newContext({ viewport: PHONE, userAgent: ua });
+      const page = await context.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(e));
+      await serve(page);
+      await page.goto(`${ORIGIN}/install.html`);
+      for (const other of ["#android", "#ios", "#desktop"]) {
+        assert.equal(await page.locator(other).isVisible(), other === id, `${id}: ${other}`);
+      }
+      assert.match(await page.locator(id).innerText(), text);
+      assert.equal(await page.locator("#android-app").isVisible(), id === "#android", "the app download shows on Android");
+      if (id === "#android") {
+        assert.equal(await page.getByRole("link", { name: "Download SkyFire for Android" }).getAttribute("href"),
+          "https://github.com/JustMoosinAround/skyfire-map/releases/latest/download/skyfire.apk");
+      }
+      assert.equal(await page.getByRole("link", { name: "Open the map" }).getAttribute("href"), "./");
+      assert.equal(await page.getByRole("link", { name: "Send feedback" }).getAttribute("href"), "https://www.ypsak.com/contact");
+      assert.equal(await page.evaluate(async () => (await fetch("icons/install-qr.svg")).status), 200);
+      assert.equal(await page.locator('link[rel="manifest"]').count(), 1);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+    const sw = readFileSync(join(SITE, "sw.js"), "utf8");
+    for (const f of ["install.html", "icons/install-qr.svg"]) assert.ok(sw.includes(`"${f}"`), `${f} cached for offline`);
+  },
+  async "install button on a phone explains the browser menu"() {
+    const ua = "Mozilla/5.0 (Linux; Android 15; SM-S908U) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36";
+    const { page } = await open(PHONE, { context: { userAgent: ua } });
+    await waitDots(page);
+    const btn = page.locator("#btn-install");
+    assert.equal(await btn.isVisible(), true);
+    await btn.click();
+    assert.match(await page.locator("#map-note").textContent(), /Tap ⋮, then “Install app”/);
+  },
+
   async "no horizontal scroll at 320 px"() {
     const { page } = await open({ width: 320, height: 700 });
     await waitDots(page);
@@ -342,6 +1066,7 @@ const once = {
       const { page } = await open(vp, { context: { colorScheme: scheme } });
       await waitDots(page);
       await page.screenshot({ path: join(SHOTS, `${name}.png`) });
+      if (name === "phone") { await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 }).catch(() => {}); await page.screenshot({ path: join(SHOTS, "phone-full.png"), fullPage: true }); }
     }
   },
 };

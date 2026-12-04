@@ -33,6 +33,15 @@
   .done { color: #7be0a8; font-weight: 600; }
   [hidden] { display: none !important; }
   kbd { font: inherit; padding: 0 5px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); }
+
+  /* one design language (shared with the map) */
+  :root { --edge: #46587a; --shadow-card: 0 2px 6px rgba(0,0,0,.35), 0 8px 20px rgba(0,0,0,.25); }
+  .card { border-color: var(--edge); border-radius: 14px; box-shadow: var(--shadow-card); }
+  .card h2 { display: flex; align-items: center; gap: 8px; }
+  .card h2::before { content: ""; width: 4px; height: 14px; border-radius: 2px; background: var(--fire); flex: none; }
+  .btn { box-shadow: 0 2px 8px rgba(0,0,0,.4); } .btn.alt { box-shadow: none; border-color: var(--edge); }
+  .btn.alt:hover { border-color: var(--fire); }
+  .btn:focus-visible { outline: 2px solid var(--fire); outline-offset: 1px; }
 </style>
 </head>
 <body>

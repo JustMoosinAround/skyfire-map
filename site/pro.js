@@ -1,4 +1,4 @@
-/* SkyFire Pro on the page: the licence on this device, its status, and where Pro's forecasts come from.
+/* SkyFire Pro on the page: the license on this device, its status, and where Pro's forecasts come from.
  * With Pro switched off (index.json "pro": {"enabled": false}) everything is free and SkyFire calls
  * Open-Meteo's free API directly, as before. Exposed as window.SkyPro.
  */
@@ -15,7 +15,7 @@
   function key() { return store.get(KEY); }
   function cached() { try { return JSON.parse(store.get(STATUS) || "null"); } catch (e) { return null; } }
 
-  // Pro features available? Off = everyone; on = an active licence, checked within the last week.
+  // Pro features available? Off = everyone; on = an active license, checked within the last week.
   function active() {
     if (!cfg.enabled) return true;
     var st = cached();
@@ -42,7 +42,7 @@
     return result;
   }
 
-  // Re-check the licence once a day; a failed check (offline) keeps the last answer within the grace week.
+  // Re-check the license once a day; a failed check (offline) keeps the last answer within the grace week.
   function refresh(force) {
     if (!cfg.enabled || !key()) return Promise.resolve(active());
     var st = cached();
@@ -53,7 +53,7 @@
     }).then(function () { return active(); });
   }
 
-  // Where Pro's forecasts and terrain come from: the Pro server (with the licence) when Pro is on.
+  // Where Pro's forecasts and terrain come from: the Pro server (with the license) when Pro is on.
   function forecastSource() {
     if (!cfg.enabled) return null;   // free Open-Meteo, as before
     return {

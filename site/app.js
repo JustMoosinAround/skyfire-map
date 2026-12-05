@@ -17,6 +17,29 @@
   var OSM_CREDIT = '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors';
   var DETAIL_ZOOM = 9;          // OpenStreetMap detail (roads, place names) from this zoom in
   var STORE_KEY = "skymap.tab";
+  var SHADE_KEY = "skymap.shade";
+  var BASE_KEY = "skymap.base";
+  // Base maps. Only free sources that allow commercial use: SkyFire's own map, and the USGS National
+  // Map's topo map (public domain, no key). USGS imagery isn't used: over Alaska its imagery service
+  // has no tiles at zooms 9-11 and the imagery+topo service none at all (Esri's imagery is below). `detail`: keep our coast, roads
+  // and labels on top of a base map.
+  var USGS = "https://basemap.nationalmap.gov/arcgis/rest/services/";
+  var USGS_CREDIT = 'Base map: <a href="https://www.usgs.gov/programs/national-geospatial-program/national-map" target="_blank" rel="noopener">USGS The National Map</a>';
+  var BASES = [
+    { id: "skyfire", name: "SkyFire" },
+    { id: "topo", name: "Topo", url: USGS + "USGSTopo/MapServer/tile/{z}/{y}/{x}", credit: USGS_CREDIT },
+  ];
+  // Satellite: Esri World Imagery through ArcGIS Location Platform (free tier allows commercial use; needs
+  // the site's API key, public_map.esri_key, restricted to the site's address in the Esri dashboard).
+  var ESRI_IMAGERY = "https://ibasemaps-api.arcgis.com/arcgis/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
+  var ESRI_CREDIT = 'Powered by <a href="https://www.esri.com" target="_blank" rel="noopener">Esri</a> · Imagery: Esri, Maxar, Earthstar Geographics, and the GIS User Community';
+  function addEsri(key) {
+    if (!/^[A-Za-z0-9._-]+$/.test(key || "") || BASES.some(function (b) { return b.id === "satellite"; })) return;
+    BASES.push({ id: "satellite", name: "Satellite", url: ESRI_IMAGERY + "?token=" + encodeURIComponent(key), max: 19,
+      detail: true, credit: ESRI_CREDIT });
+  }
+  var PANO_KEY = "skymap.pano";
+  var SECTION_KEY = "skymap.section";
   var PIN_KEY = "skymap.pin";
   var FIELD_OPACITY = 0.92;
   var STALE_OPACITY = 0.4;
@@ -118,7 +141,8 @@
 
   // ---- State ----------------------------------------------------------------
   var index, map, tabFiles = {}, current = null, loadToken = 0;
-  var fieldLayer = null, sunLayer, detailLayers, pin, lightsLayer = null, tilesOn = true;
+  var fieldLayer = null, sunLayer, detailLayers, pin, lightsLayer = null, shadeLayer = null, tilesOn = true;
+  var osmLayer = null, baseTiles = null, base = BASES[0];
   var opacity = FIELD_OPACITY, showSun = true, dragging = false;
 
   // ---- Start ----------------------------------------------------------------
@@ -129,7 +153,7 @@
   function unavailable() {
     $("unavailable").hidden = false;
     $("footer").hidden = false;   // keeps the Contact link reachable
-    $("tabs").hidden = true;
+    $("btn-layers").hidden = true;
     $("when").hidden = true;
     document.body.classList.add("is-unavailable");
   }
@@ -166,16 +190,20 @@
     var tabs = data.tabs || [];
     var nav = $("tabs");
     tabs.forEach(function (tab) {
-      var b = el("button", "tab", tab.label);
+      var b = el("button", "fc-opt");
       b.type = "button";
-      b.setAttribute("role", "tab");
-      b.setAttribute("aria-selected", "false");
+      b.setAttribute("role", "radio");
+      b.setAttribute("aria-checked", "false");
       b.dataset.id = tab.id;
+      var sw = el("span", "swatch");
+      sw.style.background = swatchFor(tab.id);
+      b.appendChild(sw);
+      b.appendChild(el("span", "fc-name", tab.label));
       b.addEventListener("click", function () { showTab(tab.id, true); });
       nav.appendChild(b);
     });
     nav.addEventListener("keydown", function (e) {
-      var step = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
+      var step = /^Arrow(Right|Down)$/.test(e.key) ? 1 : /^Arrow(Left|Up)$/.test(e.key) ? -1 : 0;
       if (!step || !current) return;
       var ids = tabs.map(function (t) { return t.id; });
       var next = ids[(ids.indexOf(current.id) + step + ids.length) % ids.length];
@@ -198,6 +226,17 @@
 
   function setWhen(tab) {
     $("when").textContent = tab.label + " " + dayTime(tab.when) + " · updated " + timeOnly(index.updated) + " AK";
+  }
+
+  // A strip of a forecast's own colour key, for its button in the Layers sheet.
+  function swatchFor(id) {
+    var type = /aurora|meteor|nlc|denali/.test(id) ? id.match(/aurora|meteor|nlc|denali/)[0] : "sky";
+    var keys = KEYS[type] || KEYS.sky;
+    var stops = keys.map(function (k) {
+      var c = STYLE[k[0]];
+      return "rgb(" + c[0] + "," + c[1] + "," + c[2] + ")";
+    });
+    return "linear-gradient(90deg, " + stops.join(", ") + ")";
   }
 
   function setupContact(data) {
@@ -304,9 +343,13 @@
     // only SkyFire's own base map (coast, hillshade, roads, towns) at every zoom.
     var pro = index.pro || {};
     tilesOn = !pro.enabled || !!pro.tiles_url;
-    if (!pro.enabled) L.tileLayer(TILES, { minZoom: DETAIL_ZOOM, maxZoom: 12, attribution: OSM_CREDIT }).addTo(map);
-    else if (pro.tiles_url) L.tileLayer(pro.tiles_url, { minZoom: DETAIL_ZOOM, maxZoom: 12, attribution: "Map tiles: licensed provider" }).addTo(map);
-    L.imageOverlay("assets/hillshade.png", bounds, { pane: "shade", interactive: false, opacity: 0.85 }).addTo(map);
+    if (!pro.enabled) osmLayer = L.tileLayer(TILES, { minZoom: DETAIL_ZOOM, maxZoom: 12, attribution: OSM_CREDIT });
+    else if (pro.tiles_url) osmLayer = L.tileLayer(pro.tiles_url, { minZoom: DETAIL_ZOOM, maxZoom: 12, attribution: "Map tiles: licensed provider" });
+    addEsri(index.esri_key);
+    var savedBase = store.get(BASE_KEY);
+    setBase(BASES.some(function (b) { return b.id === savedBase; }) ? savedBase : "skyfire", false);
+    shadeLayer = L.imageOverlay("assets/hillshade.png", bounds, { pane: "shade", interactive: false, opacity: 0.85 });
+    if (store.get(SHADE_KEY) !== "0") shadeLayer.addTo(map);
     // Light pollution: NASA's night-lights imagery (VIIRS City Lights, via GIBS), blended so black is clear
     map.createPane("lights").style.zIndex = 255;
     map.getPane("lights").style.pointerEvents = "none";
@@ -340,8 +383,30 @@
     L.marker([lat, lon], { pane: "labels", interactive: false, keyboard: false,
       icon: L.divIcon({ className: cls, html: node, iconSize: null, iconAnchor: anchor }) }).addTo(detailLayers);
   }
+  function setBase(id, remember) {
+    base = BASES.filter(function (b) { return b.id === id; })[0] || BASES[0];
+    if (remember) store.set(BASE_KEY, base.id);
+    if (baseTiles) { map.removeLayer(baseTiles); baseTiles = null; }
+    if (base.url) {
+      baseTiles = L.tileLayer(base.url, { maxNativeZoom: base.max || 16, maxZoom: 12, attribution: base.credit, className: "base-" + base.id }).addTo(map);
+      if (osmLayer && map.hasLayer(osmLayer)) map.removeLayer(osmLayer);
+    } else if (osmLayer && !map.hasLayer(osmLayer)) osmLayer.addTo(map);
+    $("map").dataset.base = base.id;
+    paintBases();
+    if (detailLayers) toggleDetail();
+  }
+  function paintBases() {
+    Array.prototype.forEach.call($("bases").children || [], function (b) {
+      var on = b.dataset.id === base.id;
+      b.setAttribute("aria-checked", String(on));
+      b.classList.toggle("on", on);
+      b.tabIndex = on ? 0 : -1;
+    });
+  }
+
   function toggleDetail() {
-    var close = tilesOn && map.getZoom() >= DETAIL_ZOOM;   // no tiles: keep our own coast, roads and labels
+    if (base.url && !base.detail) { if (map.hasLayer(detailLayers)) map.removeLayer(detailLayers); return; }   // the map has its own
+    var close = !base.url && tilesOn && map.getZoom() >= DETAIL_ZOOM;   // no tiles: keep our own coast, roads and labels
     if (close && map.hasLayer(detailLayers)) map.removeLayer(detailLayers);
     if (!close && !map.hasLayer(detailLayers)) detailLayers.addTo(map);
   }
@@ -353,17 +418,12 @@
 
   // ---- Controls: full screen, sun line, points ----------------------------------
   function setupControls() {
-    ["btn-install", "btn-lights", "btn-units", "btn-full", "btn-sun", "sunbox"].forEach(function (id) {
+    ["btn-install", "btn-units", "btn-full", "btn-layers", "layer-sheet", "sunbox"].forEach(function (id) {
       L.DomEvent.disableClickPropagation($(id));
       L.DomEvent.disableScrollPropagation($(id));
     });
     $("btn-full").addEventListener("click", toggleFull);
-    $("btn-lights").addEventListener("click", function () {
-      var type = current && current.data ? current.data.map_type : "sky";
-      var night = /aurora|meteor|nlc/.test(type), on = !(lightsLayer && map.hasLayer(lightsLayer));
-      store.set(LIGHTS_KEY + (night ? ".night" : ".day"), on ? "1" : "0");
-      showLights(on);
-    });
+    setupLayerSheet();
     var setUnitsLabel = function () {
       $("units-label").textContent = units === "metric" ? "km / m" : "mi / ft";
       $("btn-units").title = units === "metric" ? "Units: metric (tap for miles and feet)" : "Units: miles and feet (tap for metric)";
@@ -379,11 +439,10 @@
       $("map").dataset.units = units;
     });
     setupInstall();
-    $("btn-sun").addEventListener("click", function () {
-      showSun = !showSun; this.setAttribute("aria-pressed", String(showSun)); drawSun();
-    });
+
     document.addEventListener("fullscreenchange", function () { if (!document.fullscreenElement) setFull(false); });
     document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && !$("layer-sheet").hidden) { closeLayers(); $("btn-layers").focus(); return; }
       if (e.key === "Escape" && document.body.classList.contains("full") && !document.fullscreenElement) setFull(false);
     });
     var saved = null;
@@ -400,6 +459,59 @@
         movePin(pin.getLatLng());
       });
     setupLight();
+  }
+
+  // ---- Map layers: one map, the forecasts and overlays chosen in the Layers sheet ------
+  function setupLayerSheet() {
+    var grid = $("bases");
+    BASES.forEach(function (b) {
+      var btn = el("button", "fc-opt base-opt");
+      btn.type = "button";
+      btn.setAttribute("role", "radio");
+      btn.dataset.id = b.id;
+      var sw = el("span", "swatch base-swatch-" + b.id);
+      // a real tile of the Chugach above Anchorage (zoom 9)
+      if (b.url) sw.style.backgroundImage = 'url("' + b.url.replace("{z}", "9").replace("{y}", "145").replace("{x}", "43") + '")';
+      btn.appendChild(sw);
+      btn.appendChild(el("span", "fc-name", b.name));
+      btn.addEventListener("click", function () { setBase(b.id, true); });
+      grid.appendChild(btn);
+    });
+    grid.addEventListener("keydown", function (e) {
+      var step = /^Arrow(Right|Down)$/.test(e.key) ? 1 : /^Arrow(Left|Up)$/.test(e.key) ? -1 : 0;
+      if (!step) return;
+      var next = BASES[(BASES.indexOf(base) + step + BASES.length) % BASES.length].id;
+      setBase(next, true);
+      grid.querySelector('[data-id="' + CSS.escape(next) + '"]').focus();
+      e.preventDefault();
+    });
+    paintBases();
+    $("btn-layers").addEventListener("click", function () {
+      if ($("layer-sheet").hidden) openLayers(); else closeLayers();
+    });
+    $("layer-close").addEventListener("click", closeLayers);
+    $("ov-lights").addEventListener("change", function () {
+      var type = current && current.data ? current.data.map_type : "sky";
+      var night = /aurora|meteor|nlc/.test(type);
+      store.set(LIGHTS_KEY + (night ? ".night" : ".day"), this.checked ? "1" : "0");
+      showLights(this.checked);
+    });
+    $("ov-sun").addEventListener("change", function () { showSun = this.checked; drawSun(); });
+    $("ov-shade").checked = store.get(SHADE_KEY) !== "0";
+    $("ov-shade").addEventListener("change", function () {
+      store.set(SHADE_KEY, this.checked ? "1" : "0");
+      if (!shadeLayer) return;
+      if (this.checked) shadeLayer.addTo(map); else map.removeLayer(shadeLayer);
+    });
+  }
+  function openLayers() {
+    map.closePopup();   // on a phone the two overlap
+    $("layer-sheet").hidden = false;
+    $("btn-layers").setAttribute("aria-expanded", "true");
+  }
+  function closeLayers() {
+    $("layer-sheet").hidden = true;
+    $("btn-layers").setAttribute("aria-expanded", "false");
   }
 
   // ---- Installable app ------------------------------------------------------------
@@ -510,9 +622,11 @@
     if (remember) store.set(STORE_KEY, id);
     Array.prototype.forEach.call($("tabs").children, function (b) {
       var on = b.dataset.id === id;
-      b.setAttribute("aria-selected", String(on));
+      b.setAttribute("aria-checked", String(on));
+      b.classList.toggle("on", on);
       b.tabIndex = on ? 0 : -1;
     });
+    $("layers-label").textContent = tab.label;
     setWhen(tab);
 
     var mapEl = $("map");
@@ -724,7 +838,7 @@
     if (!lightsLayer) return;
     if (on && !map.hasLayer(lightsLayer)) lightsLayer.addTo(map);
     if (!on && map.hasLayer(lightsLayer)) map.removeLayer(lightsLayer);
-    $("btn-lights").setAttribute("aria-pressed", String(on));
+    $("ov-lights").checked = on;
     $("map").dataset.lights = String(on);
   }
 
@@ -948,6 +1062,7 @@
   }
 
   function onTap(e) {
+    if (!$("layer-sheet").hidden) { closeLayers(); return; }   // a tap beside the open sheet just closes it
     var tab = current, file = tab && tab.data;
     var pinTab = file && tab.file && showSun && (file.map_type === "sky" || file.map_type === "denali");
     if (pinTab) movePin(e.latlng);
@@ -1355,7 +1470,7 @@
   var EYE_M = 10;
   var LAYER_COLOUR = { low: "#ff9b5c", mid: "#c58bff", high: "#7fc8ff" };
   var light = { key: null, state: "off", forecast: null, terrain: null, eye: EYE_M, tl: {}, model: "auto", idx: 0, win: null,
-                ev: null, rising: false, p: null, timer: null, section: false };
+                ev: null, rising: false, p: null, timer: null, section: true, pano: true };
 
   function lightOff() {
     light.state = "off";
@@ -1887,17 +2002,20 @@
     var slider = $("light-slider");
     setupSize();
     setupPano();
+    // Panorama and Section start open; closing either is remembered.
+    var showView = function (key, on) {
+      light[key] = on;
+      var btn = $(key === "pano" ? "light-pano-btn" : "light-section-btn");
+      btn.setAttribute("aria-pressed", String(on));
+      $(key === "pano" ? "pano-wrap" : "section-wrap").hidden = !on;
+    };
+    showView("pano", store.get(PANO_KEY) !== "0");
+    showView("section", store.get(SECTION_KEY) !== "0");
     $("light-pano-btn").addEventListener("click", function () {
-      light.pano = !light.pano;
-      this.setAttribute("aria-pressed", String(light.pano));
-      $("pano-wrap").hidden = !light.pano;
-      renderLight();
+      showView("pano", !light.pano); store.set(PANO_KEY, light.pano ? "1" : "0"); renderLight();
     });
     $("light-section-btn").addEventListener("click", function () {
-      light.section = !light.section;
-      this.setAttribute("aria-pressed", String(light.section));
-      $("section-wrap").hidden = !light.section;
-      renderLight();
+      showView("section", !light.section); store.set(SECTION_KEY, light.section ? "1" : "0"); renderLight();
     });
     slider.addEventListener("input", function () { light.idx = +slider.value; renderLight(); });
     $("light-more").addEventListener("click", function () { setSize(light.size === "ext" ? "std" : "ext"); });

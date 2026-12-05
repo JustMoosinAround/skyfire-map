@@ -65,6 +65,8 @@ function proIndex(extra = {}) {
 async function serve(page, { index = freshIndex(), indexStatus = 200, meteo = CLEAR, meteoStatus = 200, elevation = FLAT, proStatus = "active", proLog = null } = {}) {
   await page.route(/tile\.openstreetmap\.org/, (r) => r.abort());
   await page.route(/gibs\.earthdata\.nasa\.gov/, (r) => r.abort());
+  await page.route(/basemap\.nationalmap\.gov/, (r) => r.abort());
+  await page.route(/ibasemaps-api\.arcgis\.com/, (r) => r.abort());
   await page.route(/api\.open-meteo\.com/, meteoRoute(meteo, meteoStatus, elevation));
   const meteoFake = meteoRoute(meteo, meteoStatus, elevation);
   await page.route(`${PRO_API}/**`, async (route) => {
@@ -129,7 +131,16 @@ async function open(viewport, opts = {}) {
 }
 
 const waitDots = (page) => page.waitForSelector("#map[data-dots]", { timeout: 5000 });
-const activeTab = (page) => page.locator('#tabs [role="tab"][aria-selected="true"]').textContent();
+const activeTab = (page) => page.locator('#tabs [role="radio"][aria-checked="true"] .fc-name').textContent();
+const mapNames = (page) => page.locator("#tabs .fc-name").allTextContents();
+/** Open the Layers sheet, act in it, close it again (as a viewer does). */
+async function inLayers(page, act) {
+  if (await page.locator("#layer-sheet").isHidden()) await page.locator("#btn-layers").click();
+  await act(page.locator("#layer-sheet"));
+  await page.locator("#layer-close").click();
+}
+const pickMap = (page, name) => inLayers(page, (sheet) => sheet.getByRole("radio", { name }).click());
+const toggleOverlay = (page, id) => inLayers(page, (sheet) => sheet.locator("#" + id).click());
 
 /** The fixture dot drawn on top: highest q, last in file order among ties. */
 function topDot(file) {
@@ -143,7 +154,7 @@ const cases = {
   async "renders tabs and dots"(vp) {
     const { page, errors } = await open(vp);
     await waitDots(page);
-    const labels = await page.locator('#tabs [role="tab"]').allTextContents();
+    const labels = await mapNames(page);
     assert.deepEqual(labels, ["Sunset", "Aurora", "Denali View"]);
     assert.equal(await activeTab(page), "Sunset");
     const when = await page.locator("#when").textContent();
@@ -156,10 +167,89 @@ const cases = {
     assert.deepEqual(errors, []);
   },
 
+  async "layers sheet: forecasts and overlays on one map"(vp) {
+    const { page, errors } = await open(vp);
+    await waitDots(page);
+    assert.equal(await page.locator("#layer-sheet").isVisible(), false);
+    assert.equal(await page.locator("#layers-label").textContent(), "Sunset");
+    await page.locator("#btn-layers").click();
+    assert.equal(await page.locator("#btn-layers").getAttribute("aria-expanded"), "true");
+    assert.equal(await page.locator("#ov-sun").isChecked(), true);
+    assert.equal(await page.locator("#ov-shade").isChecked(), true);
+    await page.locator("#layer-sheet").getByRole("radio", { name: "Aurora" }).click();
+    await page.waitForSelector('#map[data-tab="aurora"][data-dots]');
+    assert.equal(await page.locator("#layers-label").textContent(), "Aurora");
+    assert.equal(await page.locator("#ov-lights").isChecked(), true, "night lights on by default at night");
+    assert.equal(await page.locator("#layer-sheet").isVisible(), true, "the sheet stays open while choosing");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator("#layer-sheet").isVisible(), false);
+    // hillshade off, remembered
+    await toggleOverlay(page, "ov-shade");
+    assert.equal(await page.locator(".leaflet-shade-pane img").count(), 0);
+    await page.reload();
+    await waitDots(page);
+    assert.equal(await page.locator(".leaflet-shade-pane img").count(), 0, "hillshade choice remembered");
+    assert.deepEqual(errors, []);
+  },
+
+  async "base maps: SkyFire or USGS Topo, remembered"(vp) {
+    const { page, errors } = await open(vp);
+    await waitDots(page);
+    assert.equal(await page.locator("#map").getAttribute("data-base"), "skyfire");
+    await page.locator("#btn-layers").click();
+    assert.deepEqual(await page.locator("#bases .fc-name").allTextContents(), ["SkyFire", "Topo"]);
+    assert.equal(await page.locator('#bases [aria-checked="true"] .fc-name').textContent(), "SkyFire");
+    await page.locator("#layer-sheet").getByRole("radio", { name: "Topo", exact: true }).click();
+    assert.equal(await page.locator("#map").getAttribute("data-base"), "topo");
+    assert.match(await page.locator(".leaflet-control-attribution").textContent(), /USGS The National Map/);
+    assert.equal(await page.locator(".leaflet-labels-pane .town").count(), 0, "the topo map has its own labels");
+    assert.equal(await page.locator("#ov-sun").isChecked(), true, "the forecast and overlays stay");
+    await page.reload();
+    await waitDots(page);
+    assert.equal(await page.locator("#map").getAttribute("data-base"), "topo", "remembered");
+    await page.locator("#btn-layers").click();
+    await page.locator("#layer-sheet").getByRole("radio", { name: "SkyFire" }).click();
+    assert.equal(await page.locator("#map").getAttribute("data-base"), "skyfire");
+    assert.doesNotMatch(await page.locator(".leaflet-control-attribution").textContent(), /USGS/);
+    assert.deepEqual(errors, []);
+  },
+
+  async "base maps: Esri satellite when the site has a key"(vp) {
+    const tiles = [];
+    const { page, errors } = await open(vp, { index: { ...freshIndex(), esri_key: "AAPTtest_key-1" } });
+    page.on("request", (r) => { if (/ibasemaps-api\.arcgis\.com/.test(r.url())) tiles.push(r.url()); });
+    await waitDots(page);
+    await page.locator("#btn-layers").click();
+    assert.deepEqual(await page.locator("#bases .fc-name").allTextContents(), ["SkyFire", "Topo", "Satellite"]);
+    await page.locator("#layer-sheet").getByRole("radio", { name: "Satellite" }).click();
+    assert.equal(await page.locator("#map").getAttribute("data-base"), "satellite");
+    assert.match(await page.locator(".leaflet-control-attribution").textContent(), /Powered by Esri/);
+    assert.ok(await page.locator(".leaflet-labels-pane .town, .leaflet-labels-pane .peak").count() > 0, "our labels on the imagery");
+    await page.waitForTimeout(300);
+    assert.ok(tiles.some((u) => /World_Imagery\/MapServer\/tile\/\d+\/\d+\/\d+\?token=AAPTtest_key-1$/.test(u)), "imagery tiles carry the key");
+    assert.deepEqual(errors, []);
+  },
+
+  async "panorama and section open by default, closing remembered"(vp) {
+    const { page } = await open(vp);
+    await waitDots(page);
+    await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    assert.equal(await page.locator("#light-pano-btn").getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator("#light-section-btn").getAttribute("aria-pressed"), "true");
+    await page.waitForSelector("#pano[data-drawn]", { timeout: 10000 });
+    await page.waitForSelector("#section[data-drawn]", { timeout: 10000 });
+    await page.locator("#light-section-btn").click();
+    assert.equal(await page.locator("#section-wrap").isVisible(), false);
+    await page.reload();
+    await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    assert.equal(await page.locator("#section-wrap").isVisible(), false, "closed stays closed");
+    assert.equal(await page.locator("#pano-wrap").isVisible(), true);
+  },
+
   async "tab choice remembered"(vp) {
     const { page } = await open(vp);
     await waitDots(page);
-    await page.getByRole("tab", { name: "Aurora" }).click();
+    await pickMap(page, "Aurora");
     await page.waitForSelector('#map[data-tab="aurora"][data-dots]');
     assert.equal(await activeTab(page), "Aurora");
     assert.match(await page.locator("#when").textContent(), /^Aurora /);
@@ -195,7 +285,7 @@ const cases = {
   async "night popup has no grade word"(vp) {
     const { page } = await open(vp);
     await waitDots(page);
-    await page.getByRole("tab", { name: "Aurora" }).click();
+    await pickMap(page, "Aurora");
     await page.waitForSelector('#map[data-tab="aurora"][data-dots]');
     const dot = topDot("aurora.json");
     const pt = await page.evaluate(([lat, lon]) => {
@@ -218,7 +308,7 @@ const cases = {
     const ticks = () => page.locator("#key-ticks span").allTextContents();
     assert.deepEqual(await ticks(), ["0%", "25%", "50%", "75%", "100%"]);
     assert.match(await page.locator("#key-bar").evaluate((e) => e.style.background), /linear-gradient/);
-    await page.getByRole("tab", { name: "Aurora" }).click();
+    await pickMap(page, "Aurora");
     await page.waitForSelector('#map[data-tab="aurora"][data-dots]');
     assert.deepEqual(await ticks(), ["Cloudy", "Patchy", "Twilight", "Clear north", "Clear and dark"]);
   },
@@ -240,11 +330,11 @@ const cases = {
     const { page } = await open(vp, { index });
     await waitDots(page);
     assert.equal(await page.locator("#map-note").isVisible(), false);
-    await page.getByRole("tab", { name: "Aurora" }).click();
+    await pickMap(page, "Aurora");
     const note = page.locator("#map-note");
     await note.waitFor({ state: "visible", timeout: 3000 });
     assert.equal(await note.textContent(), "This map could not be drawn.");
-    await page.getByRole("tab", { name: "Sunset" }).click();
+    await pickMap(page, "Sunset");
     await note.waitFor({ state: "hidden", timeout: 3000 });
   },
 
@@ -315,8 +405,8 @@ const cases = {
       }),
     });
     await waitDots(page);
-    assert.deepEqual(await page.locator('#tabs [role="tab"]').allTextContents(), ["Sunset", "Aurora", "Denali View"]);
-    await page.getByRole("tab", { name: "Aurora" }).click();
+    assert.deepEqual(await mapNames(page), ["Sunset", "Aurora", "Denali View"]);
+    await pickMap(page, "Aurora");
     await page.waitForSelector('#map[data-tab="aurora"][data-dots]');
     assert.deepEqual(errors, []);
   },
@@ -335,13 +425,13 @@ const cases = {
     await waitDots(page);
     const how = page.locator(".site-footer .how");
     assert.match(await how.textContent(), /Tap the map/);
-    await page.getByRole("tab", { name: "Aurora" }).click();
+    await pickMap(page, "Aurora");
     await page.waitForSelector('#map[data-tab="aurora"][data-dots]');
     assert.match(await how.textContent(), /Look north/);
-    await page.getByRole("tab", { name: "Denali View" }).click();
+    await pickMap(page, "Denali View");
     await page.waitForSelector('#map[data-tab="denali"][data-dots]');
     assert.match(await how.textContent(), /Tap the map/);
-    await page.getByRole("tab", { name: "Sunset" }).click();
+    await pickMap(page, "Sunset");
     await page.waitForSelector('#map[data-tab="sunset"][data-dots]');
     assert.match(await how.textContent(), /Tap the map/);
   },
@@ -376,9 +466,9 @@ const cases = {
     await page.mouse.move(pinBox.x + 13, pinBox.y - 120, { steps: 8 });
     await page.mouse.up();
     assert.notEqual(await page.locator("#map").getAttribute("data-sun"), before, "moving the pin moves the line");
-    await page.locator("#btn-sun").click();
+    await toggleOverlay(page, "ov-sun");
     assert.equal(await page.locator(".leaflet-pin-pane .pin").count(), 0);
-    await page.getByRole("tab", { name: "Aurora" }).click();
+    await pickMap(page, "Aurora");
     await page.waitForSelector('#map[data-tab="aurora"][data-dots]');
     assert.equal(await page.locator("#sunbox").isVisible(), false, "no empty box on the aurora tab");
   },
@@ -386,13 +476,13 @@ const cases = {
   async "Denali View: line, hours and terrain"(vp) {
     const { page, errors } = await open(vp);
     await waitDots(page);
-    await page.getByRole("tab", { name: "Denali View" }).click();
+    await pickMap(page, "Denali View");
     await page.waitForSelector('#map[data-tab="denali"][data-dots="3"]');
     // Hour 1 (clear everywhere) from downtown Anchorage: the mountain shows, 100 %.
     assert.equal(await page.locator("#map").getAttribute("data-denali"), "100");
     assert.match(await page.locator(".sun-head").textContent(), /^Denali: 100% chance · Tue 10 AM$/);
     assert.match(await page.locator("#sunbox").textContent(), /2\d\d km · 3\d\d° (N|NNW|NW) · top [\d,]+ m visible/);
-    assert.equal(await page.locator("#btn-sun span").textContent(), "Denali line");
+    assert.equal(await page.locator("#line-label").textContent(), "Denali line");
     assert.equal(await page.locator(".denali-mark").count(), 1);
     assert.deepEqual(await page.locator("#key-ticks span").allTextContents(),
       ["Hills in the way", "0%: cloud in the way", "50%", "100%: clear view"]);
@@ -419,10 +509,10 @@ const cases = {
     await page.locator(".leaflet-popup-content").waitFor({ timeout: 3000 });
     assert.match(await page.locator(".leaflet-popup-content").innerText(), /Denali: \d+% chance|Hills hide Denali/);
     // Back to a sky tab: hours hidden, sun line back.
-    await page.getByRole("tab", { name: "Sunset" }).click();
+    await pickMap(page, "Sunset");
     await page.waitForSelector('#map[data-tab="sunset"][data-dots]');
     assert.equal(await page.locator("#hours").isVisible(), false);
-    assert.equal(await page.locator("#btn-sun span").textContent(), "Sun line");
+    assert.equal(await page.locator("#line-label").textContent(), "Sun line");
     assert.deepEqual(errors, []);
   },
 
@@ -451,7 +541,7 @@ const cases = {
     await page.locator("#light-models .model").nth(2).click();
     assert.equal(await page.locator("#light-models .model").nth(2).getAttribute("aria-pressed"), "true");
     // Not on the aurora tab.
-    await page.getByRole("tab", { name: "Aurora" }).click();
+    await pickMap(page, "Aurora");
     await page.waitForSelector('#map[data-tab="aurora"][data-dots]');
     assert.equal(await page.locator("#light").isVisible(), false);
     assert.deepEqual(errors, []);
@@ -471,9 +561,8 @@ const cases = {
     // An hour and a half before, the sun is above them.
     await page.locator("#light-slider").fill("0");
     assert.equal(await page.locator("#map").getAttribute("data-verdict"), "clear");
-    // Section: opens, draws, follows the slider.
-    assert.equal(await page.locator("#section-wrap").isVisible(), false);
-    await page.locator("#light-section-btn").click();
+    // Section: open by default, draws, follows the slider.
+    assert.equal(await page.locator("#section-wrap").isVisible(), true);
     await page.waitForSelector("#section[data-drawn]");
     const first = await page.locator("#section").getAttribute("data-drawn");
     await page.locator("#light-slider").fill("60");
@@ -499,7 +588,7 @@ const cases = {
     await page.route(`${ORIGIN}/`, async (route) => {
       let html = readFileSync(join(SITE, "index.html"), "utf8");
       html = html.replace(/<section id="light"[\s\S]*?<\/section>/, "")
-        .replace(/<button class="ctl" id="btn-sun"[\s\S]*?<\/button>/, "")
+        .replace(/<label class="overlay-opt"><input type="checkbox" id="ov-sun"[\s\S]*?<\/label>/, "")
         .replace(/<div id="hours"[^>]*><\/div>/, "");
       return route.fulfill({ status: 200, contentType: "text/html", body: html });
     });
@@ -507,7 +596,7 @@ const cases = {
     await waitDots(page);
     assert.equal(await page.locator(".leaflet-pin-pane .pin").count(), 1, "sun pin");
     assert.ok(await page.locator("#map").getAttribute("data-sun"), "sun line drawn");
-    await page.getByRole("tab", { name: "Denali View" }).click();
+    await pickMap(page, "Denali View");
     await page.waitForSelector('#map[data-tab="denali"][data-dots]');
     await page.waitForSelector("#map[data-denali]");
     assert.equal(await page.locator(".denali-mark").count(), 1, "Denali line");
@@ -525,7 +614,7 @@ const cases = {
     const { page, errors } = await open(vp);
     await waitDots(page);
     assert.equal(await page.locator("#space").isVisible(), false, "only on the aurora tab");
-    await page.getByRole("tab", { name: "Aurora" }).click();
+    await pickMap(page, "Aurora");
     await page.waitForSelector("#map[data-space]");
     const text = await page.locator("#space").innerText();
     assert.match(text, /4\.3\s+Kp now · 2 min ago/);
@@ -533,7 +622,7 @@ const cases = {
     assert.match(text, /540 km\/s\s+Solar wind/);
     assert.match(text, /Kp forecast: 3\.\d/);
     assert.equal(await page.locator(".sw-item.good").count(), 3);
-    await page.getByRole("tab", { name: "Sunset" }).click();
+    await pickMap(page, "Sunset");
     await page.waitForSelector('#map[data-tab="sunset"][data-dots]');
     assert.equal(await page.locator("#space").isVisible(), false);
     assert.deepEqual(errors, []);
@@ -553,7 +642,7 @@ const cases = {
     assert.ok(Math.abs(got.lat - want.lat) < 0.01 && Math.abs(got.lng - want.lng) < 0.01, `pin at the tap: ${JSON.stringify(got)} vs ${JSON.stringify(want)}`);
     await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
     // Denali View: tap Seward, where hills hide the mountain.
-    await page.getByRole("tab", { name: "Denali View" }).click();
+    await pickMap(page, "Denali View");
     await page.waitForSelector("#map[data-denali]");
     await page.evaluate(() => window.skyMap.setView([59.9, -149.44], 8, { animate: false }));
     const pt = await page.evaluate(() => window.skyMap.latLngToContainerPoint([60.1, -149.44]));
@@ -575,7 +664,6 @@ const cases = {
     assert.match(await page.locator("#light-verdict").textContent(), /Afterglow: high clouds (overhead|\d+–\d+ km toward the sun) still in sunlight/);
     await page.locator("#light-more").click();
     assert.match(await page.locator("#light-info").textContent(), /afterglow until \d+:\d\d PM · dark at \d+:\d\d PM/);
-    await page.locator("#light-section-btn").click();
     await page.waitForSelector("#section[data-drawn]");
     assert.match(await page.locator("#section-caption").textContent(), /^\d+° \w+ · heights/);
   },
@@ -593,7 +681,7 @@ const cases = {
     await page.reload();
     await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
     assert.equal(await page.locator("#units-label").textContent(), "km / m", "remembered");
-    await page.getByRole("tab", { name: "Denali View" }).click();
+    await pickMap(page, "Denali View");
     await page.waitForSelector("#map[data-denali]");
     assert.match(await page.locator("#sunbox").textContent(), /\d+ km · \d+° \w+ · top [\d,]+ m visible/);
     await page.locator("#btn-units").click();
@@ -604,7 +692,6 @@ const cases = {
     const { page, errors } = await open(vp);
     await waitDots(page);
     await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
-    await page.locator("#light-pano-btn").click();
     await page.waitForSelector("#pano[data-drawn]", { timeout: 10000 });
     assert.match(await page.locator("#pano-caption").textContent(), /^\d+° \w+ · /);
     // Facing the sun (SW) from Anchorage: Spurr and the Alaska Range are in view.
@@ -633,7 +720,6 @@ const cases = {
     const { page, errors } = await open(vp);
     await waitDots(page);
     await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
-    await page.locator("#light-pano-btn").click();
     await page.waitForSelector("#pano[data-drawn]", { timeout: 10000 });
     const glow = async () => +(await page.locator("#pano").getAttribute("data-glow"));
     // face east toward the Chugach (sunlit summits at sunset), around sunset
@@ -696,7 +782,7 @@ const cases = {
       return n;
     });
     assert.ok(iconInk > 100, "lit part of the moon drawn");
-    await page.getByRole("tab", { name: "Aurora" }).click();
+    await pickMap(page, "Aurora");
     await page.waitForSelector('#map[data-tab="aurora"][data-dots]');
     assert.match(await page.locator("#moon-note").textContent(), /moon/i);
     assert.deepEqual(errors, []);
@@ -707,7 +793,7 @@ const cases = {
     await waitDots(page);
     assert.equal(await page.locator("#map").getAttribute("data-lights"), "false", "no lights layer on sunset by default");
     assert.equal(await page.locator("#dark-wrap").isVisible(), false);
-    await page.getByRole("tab", { name: "Aurora" }).click();
+    await pickMap(page, "Aurora");
     await page.waitForSelector('#map[data-tab="aurora"][data-dots]');
     await page.waitForSelector("#map[data-dark]");
     assert.equal(await page.locator("#map").getAttribute("data-lights"), "true", "lights on for the aurora");
@@ -722,12 +808,12 @@ const cases = {
     assert.match(await page.locator("#dark-start").textContent(), /PM$/);
     assert.match(await page.locator("#dark-end").textContent(), /AM$/);
     // the viewer can turn the lights off; remembered for night tabs only
-    await page.locator("#btn-lights").click();
+    await toggleOverlay(page, "ov-lights");
     assert.equal(await page.locator("#map").getAttribute("data-lights"), "false");
-    await page.getByRole("tab", { name: "Sunset" }).click();
+    await pickMap(page, "Sunset");
     await page.waitForSelector('#map[data-tab="sunset"][data-dots]');
     assert.equal(await page.locator("#map").getAttribute("data-lights"), "false");
-    await page.getByRole("tab", { name: "Aurora" }).click();
+    await pickMap(page, "Aurora");
     await page.waitForSelector('#map[data-tab="aurora"][data-dots]');
     assert.equal(await page.locator("#map").getAttribute("data-lights"), "false", "the off choice is remembered");
     assert.deepEqual(errors, []);
@@ -737,7 +823,6 @@ const cases = {
     const { page } = await open(vp);
     await waitDots(page);
     await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
-    await page.locator("#light-pano-btn").click();
     await page.waitForSelector("#pano[data-drawn]", { timeout: 10000 });
     assert.match(await page.locator("#pano").getAttribute("data-moon"), /^\d+,-?\d+$/);
   },
@@ -746,7 +831,6 @@ const cases = {
     const { page, errors } = await open(vp);
     await waitDots(page);
     await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
-    await page.locator("#light-pano-btn").click();
     await page.waitForSelector("#pano[data-drawn]", { timeout: 10000 });
     const facing = async () => +(/^(\d+)°/.exec(await page.locator("#pano-caption").textContent())[1]);
     await page.locator("#pano-compass").click();
@@ -773,7 +857,6 @@ const cases = {
     const { page } = await open(vp);
     await waitDots(page);
     await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
-    await page.locator("#light-pano-btn").click();
     await page.waitForSelector("#pano[data-drawn]", { timeout: 10000 });
     await page.locator("#pano-compass").click();
     await page.waitForFunction(() => /No compass/.test(document.querySelector("#pano-caption").textContent), null, { timeout: 6000 });

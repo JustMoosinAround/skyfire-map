@@ -62,7 +62,7 @@ button { font: inherit; }
 }
 .get-app-btn:hover { opacity: 0.9; }
 body.in-app .get-app-btn { display: none; }
-.get-app-btn:focus-visible, .tab:focus-visible, .ctl:focus-visible {
+.get-app-btn:focus-visible, .fc-opt:focus-visible, .layers-btn:focus-visible, .ctl:focus-visible {
   outline: 2px solid var(--fire);
   outline-offset: 2px;
 }
@@ -76,30 +76,6 @@ main {
   min-width: 0;
 }
 .bar-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-bottom: 8px; }
-.tabs {
-  display: flex;
-  gap: 3px;
-  padding: 3px;
-  border-radius: 9px;
-  background: var(--chip);
-  overflow-x: auto;
-  scrollbar-width: none;
-  max-width: 100%;
-}
-.tabs::-webkit-scrollbar { display: none; }
-.tab {
-  flex: none;
-  appearance: none;
-  border: 0;
-  border-radius: 6px;
-  background: none;
-  color: var(--muted);
-  font-weight: 500;
-  padding: 6px 12px;
-  cursor: pointer;
-}
-.tab:hover { color: var(--text); }
-.tab[aria-selected="true"] { background: var(--text); color: var(--bg); }
 .when { margin: 0; color: var(--muted); font-size: 0.875rem; }
 .when:empty { display: none; }
 .hours { display: flex; gap: 4px; overflow-x: auto; scrollbar-width: thin; padding-bottom: 6px; margin-bottom: 4px; }
@@ -168,6 +144,82 @@ main {
 }
 .ctl[aria-pressed="true"] { border-color: var(--fire); }
 .ctl svg { width: 16px; height: 16px; flex: none; }
+
+/* Map layers (as on the Wild Ice map): a Layers button at the top left opens a sheet with the
+   forecast to show and the overlays on top. */
+.layer-tools {
+  position: absolute;
+  top: 10px;
+  left: max(10px, env(safe-area-inset-left, 0px));
+  z-index: 800;
+}
+.layers-btn {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 7px 11px 7px 9px;
+  box-shadow: var(--shadow);
+  cursor: pointer;
+}
+.layers-btn svg { width: 18px; height: 18px; flex: none; }
+.layers-btn[aria-expanded="true"] { border-color: var(--fire); color: var(--fire); }
+.map-sheet {
+  position: absolute;
+  z-index: 1000;
+  top: 52px;
+  left: max(10px, env(safe-area-inset-left, 0px));
+  width: min(320px, calc(100% - 20px));
+  max-height: calc(100% - 62px);
+  overflow: auto;
+  background: #101a29;
+  color: var(--text);
+  border: 1px solid #3b4d68;
+  border-radius: 10px;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, .6), 0 4px 10px rgba(0, 0, 0, .55), 0 18px 44px rgba(0, 0, 0, .7);
+  padding: 10px 12px 12px;
+  font-size: 0.875rem;
+}
+.map-sheet[hidden] { display: none; }
+.map-sheet .fhead { display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #3b4d68; padding-bottom: 8px; margin-bottom: 4px; }
+.map-sheet .fclose { appearance: none; background: none; border: 0; color: var(--muted); font-size: 16px; min-width: 36px; min-height: 36px; cursor: pointer; }
+.map-sheet h4 { margin: 12px 0 6px; font-size: 0.75rem; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .05em; }
+.fc-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.fc-opt {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 6px 5px;
+  border: 1px solid #3b4d68;
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.75rem;
+  line-height: 1.2;
+  font-weight: 500;
+  text-align: center;
+  cursor: pointer;
+}
+.fc-opt.on { border-color: var(--fire); box-shadow: 0 0 0 1px var(--fire); }
+.fc-opt .swatch { height: 26px; border-radius: 5px; }
+.base-opt .swatch { background: var(--land) center / cover no-repeat; }
+.base-swatch-skyfire { background: radial-gradient(circle at 30% 40%, #3a4a62 0 18%, transparent 19%), linear-gradient(135deg, var(--sea) 0 40%, var(--land) 41%) !important; }
+/* USGS Topo is a bright paper map: dim it so the forecast colors still read */
+.base-topo { filter: brightness(0.72) saturate(0.85); }
+.base-satellite { filter: brightness(0.85); }
+.overlay-list { display: grid; gap: 2px; }
+.overlay-opt { display: flex; gap: 10px; align-items: flex-start; padding: 4px 2px; cursor: pointer; }
+.overlay-opt input { margin: 2px 0 0; width: 18px; height: 18px; accent-color: var(--fire); flex: none; }
+.overlay-opt span { display: flex; flex-direction: column; }
+.overlay-opt small { color: var(--muted); font-size: 0.75rem; }
 
 .sunbox {
   position: absolute;
@@ -337,7 +389,7 @@ body.full .map-wrap { min-height: 0; border-radius: 0; border-left: 0; border-ri
   .site-title { font-size: 1.1rem; letter-spacing: 0.22em; }
   .brand-cta { font-size: 0.78rem; }
   .get-app-btn { padding: 8px 12px; font-size: 0.72rem; letter-spacing: 0.08em; }
-  .tab { padding: 6px 10px; }
+  .map-sheet { width: calc(100% - 20px); }
   .when { font-size: 0.8125rem; width: 100%; }
   .ctl span { display: none; }
   .sunbox { max-width: calc(100% - 70px); }

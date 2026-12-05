@@ -76,6 +76,17 @@ Wix menu names may differ slightly from these; look for the same idea.
 5. Switch to the **mobile view** in the editor, check it, and set the height there too so nothing is cut off.
 6. Click **Publish**.
 
+## Optional: Satellite base map
+
+The Layers button offers SkyFire's own map and the USGS Topo map (free, public domain, no setup). A Satellite choice (Esri World Imagery) appears once you add a free Esri API key. Esri's free tier is 2 million map tiles a month and allows commercial use; past that it's $0.15 per 1,000 tiles (check https://location.arcgis.com/pricing/).
+
+1. Sign up for a free ArcGIS Location Platform account: https://location.arcgis.com/sign-up/
+2. In the dashboard (https://location.arcgis.com/), create a new **API key** (developer credentials).
+3. Privileges: **Location services > Basemaps** only. Nothing else.
+4. Referrer URLs: `https://justmoosinaround.github.io` (the map's address). This stops anyone else using your key on their site. The key is visible in the page, which is normal for map keys; the referrer limit is what protects it.
+5. Expiration: choose the longest. **Write the expiry date here: ____** When it lapses the Satellite choice stops loading (the other maps keep working).
+6. In the private repo's `settings.yaml`, under `public_map:`, set `esri_key:` to the key. The next publish adds the Satellite choice.
+
 ## Open-Meteo terms (please read)
 
 Forecasts come from Open-Meteo's free service, which is for **non-commercial use**. The map is run as a free public service: no ads, nothing behind a paywall, nothing sold through it. Keep it that way, or switch to Open-Meteo's paid commercial plan (only an API key setting would need adding).

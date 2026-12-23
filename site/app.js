@@ -51,6 +51,7 @@
   var STYLE = {
     blocked:   [236, 239, 244, 0.52, 0.00],
     partly:    [190, 197, 208, 0.38, 0.00],
+    under:     [214, 160, 190, 0.40, 0.00],   // cloudy horizon, but the light may get under it
     plain:     [242, 196, 48, 0.42, 0.40],
     alpenglow: [255, 122, 61, 0.45, 0.50],
     lit:       [236, 72, 128, 0.47, 0.50],
@@ -129,6 +130,10 @@
   function dayTime(iso) { var p = parts(iso); return p.weekday + " " + p.month + " " + p.day + ", " + clock(p); }
   function weekdayTime(iso) { var p = parts(iso); return p.weekday + " " + clock(p); }
   function timeOnly(iso) { return clock(parts(iso)); }
+  function dayTimeShort(iso) {   // the time alone when it is today, else with its day
+    var a = parts(iso), b = parts(new Date().toISOString());
+    return a.month === b.month && a.day === b.day ? clock(a) : dayTime(iso);
+  }
 
   function el(tag, cls, text) {
     var node = document.createElement(tag);
@@ -146,9 +151,13 @@
   var opacity = FIELD_OPACITY, showSun = true, dragging = false;
 
   // ---- Start ----------------------------------------------------------------
-  fetch("data/index.json", { cache: "no-store" })
-    .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
-    .then(start, unavailable);
+  function fetchIndex() {
+    checkedAt = Date.now();
+    return fetch("data/index.json", { cache: "no-store" })
+      .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); });
+  }
+  var checkedAt = 0;
+  fetchIndex().then(start, unavailable);
 
   function unavailable() {
     $("unavailable").hidden = false;
@@ -177,19 +186,35 @@
     $("footer").hidden = false;
     document.querySelector(".site-credits").textContent = data.credits || "";
 
-    var age = Date.now() - Date.parse(data.updated);
-    if (age > data.stale_hours * 3600e3) {
-      opacity = STALE_OPACITY;
-      var stale = $("stale");
-      stale.textContent = "Out of date (updated " + dayTime(data.updated) + ")";
-      stale.hidden = false;
-    }
-
     // Everything above the map is laid out before the map exists: the map box is flex:1,
     // and Leaflet fits the view to the size it measures when it is created.
-    var tabs = data.tabs || [];
+    showAge();
+    buildTabs();
+    $("tabs").addEventListener("keydown", function (e) {
+      var step = /^Arrow(Right|Down)$/.test(e.key) ? 1 : /^Arrow(Left|Up)$/.test(e.key) ? -1 : 0;
+      if (!step || !current) return;
+      var ids = index.tabs.map(function (t) { return t.id; });
+      var next = ids[(ids.indexOf(current.id) + step + ids.length) % ids.length];
+      showTab(next, true);
+      this.querySelector('[data-id="' + CSS.escape(next) + '"]').focus();
+      e.preventDefault();
+    });
+    var chosen = firstTab(store.get(STORE_KEY));
+    if (chosen) setWhen(chosen);
+
+    $("map-wrap").hidden = false;
+    setupMap();
+    setupControls();
+    addSpots(data.spots || []);
+    watchAge();
+    if (!chosen) { showNote("No forecast maps are available right now."); return; }
+    showTab(chosen.id, false);
+  }
+
+  function buildTabs() {
     var nav = $("tabs");
-    tabs.forEach(function (tab) {
+    nav.textContent = "";
+    (index.tabs || []).forEach(function (tab) {
       var b = el("button", "fc-opt");
       b.type = "button";
       b.setAttribute("role", "radio");
@@ -202,30 +227,77 @@
       b.addEventListener("click", function () { showTab(tab.id, true); });
       nav.appendChild(b);
     });
-    nav.addEventListener("keydown", function (e) {
-      var step = /^Arrow(Right|Down)$/.test(e.key) ? 1 : /^Arrow(Left|Up)$/.test(e.key) ? -1 : 0;
-      if (!step || !current) return;
-      var ids = tabs.map(function (t) { return t.id; });
-      var next = ids[(ids.indexOf(current.id) + step + ids.length) % ids.length];
-      showTab(next, true);
-      nav.querySelector('[data-id="' + CSS.escape(next) + '"]').focus();
-      e.preventDefault();
-    });
-    var remembered = store.get(STORE_KEY);
-    var chosen = !tabs.length ? null
-      : tabs.some(function (t) { return t.id === remembered; }) ? remembered : tabs[0].id;
-    if (chosen) setWhen(tabs.filter(function (t) { return t.id === chosen; })[0]);
-
-    $("map-wrap").hidden = false;
-    setupMap();
-    setupControls();
-    addSpots(data.spots || []);
-    if (!chosen) { showNote("No forecast maps are available right now."); return; }
-    showTab(chosen, false);
   }
 
-  function setWhen(tab) {
-    $("when").textContent = tab.label + " " + dayTime(tab.when) + " · updated " + timeOnly(index.updated) + " AK";
+  // ---- How old, and what's next ------------------------------------------------------------------
+  // The app stays open for days on a phone, and runs offline from its last copy: nothing here may pass off
+  // an old forecast as the current one.
+  // Is this map's time over? (Runs before Dec 2026 have no `until`: an hour after the sun event, else half a night.)
+  function isOver(tab) {
+    var until = Date.parse(tab.until);
+    if (isNaN(until)) until = Date.parse(tab.when) + (/sunrise|sunset/.test(tab.id) ? 1 : tab.id === "denali" ? 24 : 7) * 3600e3;
+    return Date.now() > until;
+  }
+  // The map to open on: the one last picked if it isn't over, else the first that isn't.
+  function firstTab(id) {
+    var tabs = index.tabs || [], picked = tabs.filter(function (t) { return t.id === id; })[0];
+    var next = tabs.filter(function (t) { return !isOver(t); })[0];
+    return picked && !isOver(picked) ? picked : next || picked || tabs[0] || null;
+  }
+  // -1: this file is from an older run than the index (an offline copy), 1: from a newer one, 0: the same.
+  function fileAge(tab, file) {
+    var sign = function (a, b) { return a && b ? Math.sign(Date.parse(a) - Date.parse(b)) || 0 : 0; };
+    return sign(file.updated, index.updated) || sign(file.when, tab.when);
+  }
+  function setWhen(tab, file) {
+    var when = (file && (file.hours ? file.hours[denaliHour] : file.when)) || tab.when;
+    $("when").textContent = tab.label + " " + dayTime(when) + " · updated " + dayTimeShort((file && file.updated) || index.updated) + " AK";
+  }
+  // The notice above the map, and a faded colour layer, when what's on show is old.
+  function showAge() {
+    var file = current && current.file && current.data, text = "";
+    if (Date.now() - Date.parse(index.updated) > index.stale_hours * 3600e3) text = "Out of date (updated " + dayTime(index.updated) + ")";
+    else if (file && fileAge(current, file) < 0) {
+      text = "This map is from an older forecast (" + (file.updated ? "updated " + dayTime(file.updated) : "for " + dayTime(file.when)) + ")";
+    }
+    var stale = $("stale");
+    stale.textContent = text;
+    stale.hidden = !text;
+    opacity = text ? STALE_OPACITY : FIELD_OPACITY;
+    if (fieldLayer) { fieldLayer.setOpacity(opacity); $("map").dataset.opacity = String(opacity); }
+  }
+
+  var CHECK_MS = 5 * 60000, AWAY_MS = 30 * 60000, LIGHT_MS = 3600e3;
+  function watchAge() {
+    var leftAt = null;
+    var back = function () { var gone = leftAt ? Date.now() - leftAt : 0; leftAt = null; refresh(gone > AWAY_MS); };
+    document.addEventListener("visibilitychange", function () { if (document.hidden) leftAt = Date.now(); else back(); });
+    window.addEventListener("pageshow", function (e) { if (e.persisted) back(); });
+    window.addEventListener("online", function () { checkedAt = 0; refresh(false); });
+    setInterval(function () { if (!document.hidden) refresh(false); }, 10 * 60000);
+  }
+  // Look for a newer forecast. `reopened`: you were away a while, so draw again for the time it is now, and
+  // let a map that's over make way for the next.
+  function refresh(reopened) {
+    if (current) {
+      var old = current.data && fileAge(current, current.data) < 0;
+      if (old) delete tabFiles[current.file];   // an offline copy: try for the real one
+      if (reopened && Date.now() - light.at > LIGHT_MS) light.key = null;   // check the light again too
+      if (old || reopened) showTab((reopened ? firstTab(current.id) : current).id, false);
+      else setWhen(current, current.data);
+    }
+    showAge();
+    if (Date.now() - checkedAt < CHECK_MS) return;
+    fetchIndex().then(function (data) {
+      if (!(Date.parse(data.updated) > Date.parse(index.updated))) return;
+      var id = current && current.id;
+      index = data;
+      tabFiles = {};
+      current = null;
+      buildTabs();
+      var next = firstTab(id);
+      if (next) showTab(next.id, false); else showNote("No forecast maps are available right now.");
+    }).catch(function () { /* no signal: the notice says how old this is, and the next try is soon */ });
   }
 
   // A strip of a forecast's own colour key, for its button in the Layers sheet.
@@ -343,8 +415,8 @@
     // only SkyFire's own base map (coast, hillshade, roads, towns) at every zoom.
     var pro = index.pro || {};
     tilesOn = !pro.enabled || !!pro.tiles_url;
-    if (!pro.enabled) osmLayer = L.tileLayer(TILES, { minZoom: DETAIL_ZOOM, maxZoom: 12, attribution: OSM_CREDIT });
-    else if (pro.tiles_url) osmLayer = L.tileLayer(pro.tiles_url, { minZoom: DETAIL_ZOOM, maxZoom: 12, attribution: "Map tiles: licensed provider" });
+    if (!pro.enabled) osmLayer = L.tileLayer(TILES, { minZoom: DETAIL_ZOOM, maxZoom: 12, className: "osm-tiles", attribution: OSM_CREDIT });
+    else if (pro.tiles_url) osmLayer = L.tileLayer(pro.tiles_url, { minZoom: DETAIL_ZOOM, maxZoom: 12, className: "osm-tiles", attribution: "Map tiles: licensed provider" });
     addEsri(index.esri_key);
     var savedBase = store.get(BASE_KEY);
     setBase(BASES.some(function (b) { return b.id === savedBase; }) ? savedBase : "skyfire", false);
@@ -627,7 +699,7 @@
       b.tabIndex = on ? 0 : -1;
     });
     $("layers-label").textContent = tab.label;
-    setWhen(tab);
+    setWhen(tab, tab.data);
 
     var mapEl = $("map");
     delete mapEl.dataset.dots;
@@ -635,6 +707,7 @@
     map.closePopup();
     clearField();
     hideNote();
+    showAge();
 
     if (!tab.file) { showNote(tab.error || "This map could not be drawn."); drawSun(); return; }
     var token = ++loadToken;
@@ -898,6 +971,13 @@
 
   function drawTab(tab, file) {
     current.data = file;
+    if (fileAge(tab, file) > 0) { checkedAt = 0; refresh(false); }   // a run newer than this page's index: get that too
+    if (file.hours) {   // the hour you picked, if this run still has it and it isn't over
+      denaliHour = Math.max(firstHour(file), file.hours.indexOf(denaliAt));
+      denaliAt = file.hours[denaliHour];
+    }
+    setWhen(tab, file);
+    showAge();
     setHow(file.map_type);
     setTimeout(renderMoon, 0);
     if (file.map_type === "denali") { drawDenaliTab(tab, file); return; }
@@ -1161,7 +1241,7 @@
   // denali.json: hourly low/mid/high cloud on 0.25° nodes. assets/denali_los.json: metres of the mountain that
   // clear the terrain and the Earth's curve from each place. The % is worked out here for any spot.
   var DENALI_MIN_M = 300;     // less than this showing over the hills counts as hidden
-  var denaliHour = 0, losGrid = null, losLoading = null;
+  var denaliHour = 0, denaliAt = null, losGrid = null, losLoading = null;
 
   function loadLos() {
     if (!losLoading) {
@@ -1240,13 +1320,17 @@
     c = [0, 1, 2, 3].map(function (k) { return h[k] + (c[k] - h[k]) * open; });
     return [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]];
   }
+  // The first hour that isn't over (0 when they all are: an old forecast).
+  function firstHour(file) {
+    for (var i = 0; i < file.hours.length; i++) if (Date.parse(file.hours[i]) + 3600e3 > Date.now()) return i;
+    return 0;
+  }
   function hourLabel(iso) { var p = parts(iso); return { day: p.weekday, time: p.hour + (p.minute === "00" ? "" : ":" + p.minute) + " " + p.dayPeriod }; }
 
   function drawDenaliTab(tab, file) {
     loadLos().then(function () {
       if (current !== tab) return;
-      if (denaliHour >= file.hours.length) denaliHour = 0;
-      drawHours(file);
+      drawHours(tab, file);
       drawDenaliField(file);
       showKey("denali");
       drawSun();
@@ -1255,11 +1339,12 @@
       mapEl.dataset.dots = String(file.hours.length);
     });
   }
-  function drawHours(file) {
-    var box = $("hours");
+  function drawHours(tab, file) {
+    var box = $("hours"), first = firstHour(file);
     box.textContent = "";
     var lastDay = null;
     file.hours.forEach(function (iso, i) {
+      if (i < first) return;
       var h = hourLabel(iso), b = el("button", "hour");
       b.type = "button";
       b.setAttribute("aria-pressed", String(i === denaliHour));
@@ -1267,8 +1352,10 @@
       b.appendChild(document.createTextNode(h.time));
       b.addEventListener("click", function () {
         denaliHour = i;
+        denaliAt = iso;
+        setWhen(tab, file);
         setTimeout(renderMoon, 0);
-        Array.prototype.forEach.call(box.children, function (x, j) { x.setAttribute("aria-pressed", String(j === i)); });
+        Array.prototype.forEach.call(box.children, function (x) { x.setAttribute("aria-pressed", String(x === b)); });
         drawDenaliField(file);
         drawSun();
         map.closePopup();
@@ -1373,8 +1460,11 @@
     var shows = v.shows == null ? "" : v.hidden ? " · hills block the view" : " · top " + fmtHeight(Math.round(v.shows / 100) * 100) + " visible";
     box.appendChild(el("p", "sun-help", fmtDist(v.dist) + " · " + Math.round(v.az) + "° " + compassName(v.az) + shows));
     if (!v.hidden) {
-      var best = 0, bestI = 0;
-      file.hours.forEach(function (iso, i) { var c = denaliView(file, i, p.lat, p.lng).chance; if (c > best) { best = c; bestI = i; } });
+      var best = -1, bestI = 0;
+      for (var hi = firstHour(file); hi < file.hours.length; hi++) {
+        var c = denaliView(file, hi, p.lat, p.lng).chance;
+        if (c > best) { best = c; bestI = hi; }
+      }
       var bh = hourLabel(file.hours[bestI]);
       box.appendChild(el("p", "sun-key", "Best: " + bh.day + " " + bh.time + " (" + best + "%)"));
     }
@@ -1430,7 +1520,7 @@
     box.textContent = "";
     var file = current && current.data, type = file ? file.map_type : null;
     $("line-label").textContent = type === "denali" ? "Denali line" : "Sun line";
-    if (type !== "sky" || !current.file || !showSun) { lightOff(); if (rayLayer) rayLayer.clearLayers(); }
+    if (type !== "sky" || !current.file || !showSun) lightOff();
     if (type === "denali" && current.file) { drawDenaliLine(file); return; }
     var sky = type === "sky" && current.file;
     if (!sky || !showSun) {
@@ -1442,7 +1532,7 @@
     box.hidden = false;
     var p = pin.getLatLng(), rising = /sunrise/i.test(current.id + " " + current.label);
     var ev = sunEvent(p.lat, p.lng, file.when || current.when, rising);
-    if (!ev) { box.appendChild(el("p", "sun-head", "No " + (rising ? "sunrise" : "sunset") + " here today")); return; }
+    if (!ev) { lightOff(); box.appendChild(el("p", "sun-head", "No " + (rising ? "sunrise" : "sunset") + " here today")); return; }
     var far = dest(p.lat, p.lng, ev.az, 260), back = dest(p.lat, p.lng, ev.az + 180, 60);
     L.polyline([[p.lat, p.lng], far], { pane: "sun", color: "#ffd27a", weight: 2, opacity: 0.95, dashArray: "6 6", interactive: false }).addTo(sunLayer);
     L.polyline([[p.lat, p.lng], back], { pane: "sun", color: "#ffd27a", weight: 1.5, opacity: 0.5, dashArray: "2 6", interactive: false }).addTo(sunLayer);
@@ -1470,13 +1560,26 @@
   var EYE_M = 10;
   var LAYER_COLOUR = { low: "#ff9b5c", mid: "#c58bff", high: "#7fc8ff" };
   var light = { key: null, state: "off", forecast: null, terrain: null, eye: EYE_M, tl: {}, model: "auto", idx: 0, win: null,
-                ev: null, rising: false, p: null, timer: null, section: true, pano: true };
+                ev: null, rising: false, p: null, timer: null, section: true, pano: true, at: 0 };
 
   function lightOff() {
     light.state = "off";
     light.key = null;
+    clearLight();
     $("light").hidden = true;
     delete $("map").dataset.light;
+  }
+  // Take the last answer off the map and the panel: it belongs to another spot or another sun.
+  function clearLight() {
+    if (rayLayer) rayLayer.clearLayers();
+    ["light-bar", "rain-bar", "light-info", "light-rings", "light-models", "pano-caption", "section-caption"].forEach(function (id) { $(id).textContent = ""; });
+    $("rain-bar").hidden = true;
+    ["pano", "section"].forEach(function (id) {
+      var cv = $(id);
+      if (cv.getContext) cv.getContext("2d").clearRect(0, 0, cv.width, cv.height);
+      ["drawn", "glow", "moon", "peaks"].forEach(function (k) { delete cv.dataset[k]; });
+    });
+    delete $("map").dataset.verdict;
   }
 
   function lightFor(p, ev, rising) {
@@ -1489,7 +1592,7 @@
     $("light-pro").hidden = !locked;
     if (locked) {   // SkyFire Pro is on and this viewer has no active licence: offer it, call nothing
       light.state = "locked"; light.key = null;
-      if (rayLayer) rayLayer.clearLayers();
+      clearLight();
       $("map").dataset.light = "locked";
       return;
     }
@@ -1499,6 +1602,7 @@
       light.state = "loading";
       light.forecast = null;
       light.tl = {};
+      if (!compass.on) pano.center = null;   // face the sun of this sunrise or sunset
       // start 10 min before sunset / after sunrise
       light.idx = Math.round((light.ev.ms + (rising ? 10 : -10) * 60000 - Math.ceil(light.win[0] / 60000) * 60000) / 60000);
       clearTimeout(light.timer);
@@ -1513,17 +1617,16 @@
     var nodes = SkyLight.nodesFor(p.lat, p.lng, rng[0], rng[1]);
     // Forecast first, then terrain (one after the other keeps under the free per-minute limit). Terrain is
     // a bonus: without it the check still runs over a sea-level horizon.
-    var forecast;
-    SkyLight.fetchForecast(nodes, new Date(w[0]).toISOString()).then(function (f) {
+    var forecast, wanted = function () { return light.key === key; };   // the pin moved: stop downloading
+    SkyLight.fetchForecast(nodes, new Date(w[0]).toISOString(), null, wanted).then(function (f) {
       forecast = f;
       if (light.key !== key) return null;
-      // Terrain: the app's own 1 km grid when the pin is inside it (no download), else Open-Meteo's.
-      var lo = rng[0], hi = rng[1];
-      var remote = function () { return SkyLight.fetchProfiles(p.lat, p.lng, lo, hi).catch(function () { return null; }); };
-      return panoData().then(function () {
-        var t = SkyLight.localProfiles(p.lat, p.lng, lo, hi, function (la, lon) { return pano.grid.at(la, lon); });
-        return t || remote();
-      }, remote);
+      // Terrain: the app's own 1 km grid, and Open-Meteo's for the points beyond it.
+      var profiles = function (own) {
+        return SkyLight.fetchProfiles(p.lat, p.lng, rng[0], rng[1], null, own, wanted).catch(function () { return null; });
+      };
+      return panoData().then(function () { return profiles(function (la, lon) { return pano.grid.at(la, lon); }); },
+        function () { return profiles(null); });
     }).then(function (t) {
       var f = forecast;
       if (light.key !== key) return;
@@ -1531,6 +1634,7 @@
       light.terrain = t;
       light.eye = t ? t.ground + 2 : EYE_M;
       light.state = "ready";
+      light.at = Date.now();
       ["auto"].concat(f.models()).forEach(function (m) {
         light.tl[m] = SkyLight.timeline(f, p.lat, p.lng, w[0], w[1], m, light.eye, t);
       });
@@ -1565,11 +1669,12 @@
     mapEl.dataset.light = light.state;
     verdict.className = "light-verdict";
     verdict.textContent = "";
-    if (light.state === "loading") { verdict.textContent = "Checking…"; bar.textContent = ""; slider.disabled = true; return; }
+    if (light.state !== "ready") clearLight();
+    if (light.state === "loading") { verdict.textContent = "Checking…"; slider.disabled = true; return; }
     if (light.state === "error") {
       verdict.textContent = "Couldn't load the forecast. Move the pin to retry." +
         (light.error ? " (Open-Meteo said: " + light.error + ")" : "");
-      bar.textContent = ""; slider.disabled = true; return;
+      slider.disabled = true; return;
     }
     if (light.state !== "ready") return;
     var tl = light.tl[light.model];
@@ -1652,7 +1757,7 @@
     if ($("pano-wrap").hidden || !cv.getContext) return;
     if (!pano.grid) {
       cap.textContent = "Loading…";
-      panoData().then(function () { if (light.pano) drawPano(m); }, function () { cap.textContent = "Terrain unavailable."; });
+      panoData().then(function () { if (light.pano && light.state === "ready") renderLight(); }, function () { cap.textContent = "Terrain unavailable."; });
       return;
     }
     var p = light.p, key = p.lat.toFixed(4) + "," + p.lng.toFixed(4);
@@ -1765,11 +1870,14 @@
   // Alpenglow on a visible crest: is it still in sunlight, and what colour is the light?
   // Sun up and low (< 8°): gold to orange. Sun down: the crest is lit while it stands above the Earth's
   // shadow there (lower toward the sun, higher away from it); pink, fading as the shadow reaches it.
-  // A crest sitting in thick forecast cloud stays grey.
-  var GLOW_MAX_ALT = 8;
+  // Ridges toward the sun show you their shaded side; a crest in thick forecast cloud, or with cloud or
+  // higher ground between it and the sun, stays grey.
+  var GLOW_MAX_ALT = 8, SIDE_ON = -0.2;   // SIDE_ON: from ~12° short of side-on to the sun, a ridge starts to catch it
   function alpenglow(cr, az, m, f) {
     var alt = m.alt;
     if (alt > GLOW_MAX_ALT || alt < -8 || cr.h < 300) return null;
+    var facing = -Math.cos((az - m.az) * RAD);                 // 1 = opposite the sun, -1 = right in front of it
+    if (facing <= SIDE_ON) return null;
     var toward = cr.km * Math.cos((az - m.az) * RAD);          // the crest's distance toward the sun
     var c, a;
     if (alt >= 0) {
@@ -1786,8 +1894,24 @@
     if (f && cr.lat != null) {
       var low = f.cover(cr.lat, cr.lon, "low", m.ms, light.model), mid = f.cover(cr.lat, cr.lon, "mid", m.ms, light.model);
       if (Math.max(low, mid) >= 80) return null;                // in cloud
+      a *= Math.min(1, (facing - SIDE_ON) / 0.6) * crestLight(cr, toward, m, f);
+      if (a < 0.05) return null;
     }
     return { r: c.r, g: c.g, b: c.b, a: a };
+  }
+
+  // The light on a crest at this minute (see SkyLight.lightAt), kept while the view turns.
+  var crestKept = { key: null, map: null };
+  function crestLight(cr, toward, m, f) {
+    var p = light.p, set = [light.key, m.ms, light.model].join("|");
+    if (crestKept.key !== set) crestKept = { key: set, map: {} };
+    var key = cr.lat.toFixed(4) + "," + cr.lon.toFixed(4);
+    if (crestKept.map[key] === undefined) {
+      crestKept.map[key] = SkyLight.lightAt(f, cr.lat, cr.lon, cr.h, m.az, m.alt + toward / R_KM / RAD, m.ms, light.model,
+        function (la, lon) { return pano.grid.at(la, lon); },
+        function (km) { var d = toward + km; return SkyLight.dest(p.lat, p.lng, d < 0 ? m.az + 180 : m.az, Math.abs(d)); });
+    }
+    return crestKept.map[key];
   }
 
   // Full screen panorama: the light panel (verdict, slider, skyline) fills the screen.

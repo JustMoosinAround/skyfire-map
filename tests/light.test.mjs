@@ -2,7 +2,10 @@
 import { createRequire } from "node:module";
 import assert from "node:assert/strict";
 const require = createRequire(import.meta.url);
-const L = require("../site/lightcheck.js");
+const FILE = require.resolve("../site/lightcheck.js");
+const L = require(FILE);
+/** The engine as a page that was just opened: nothing downloaded yet. */
+function freshEngine() { delete require.cache[FILE]; return require(FILE); }
 
 const ANC = [61.2181, -149.9003];
 const SUNSET = "2026-11-21T01:20:00Z";   // Fri Nov 20, ~4:10 PM AKST
@@ -200,7 +203,7 @@ test("terrain profiles: Open-Meteo elevation requests in batches of 100", async 
   assert.equal(t.at(ev.az, 1.5), 120);
 });
 
-test("downloads go one at a time, retry once on Open-Meteo's per-minute limit, and report its reason", async () => {
+test("downloads go one at a time, retry on Open-Meteo's per-minute limit, and report its reason", async () => {
   let inFlight = 0, most = 0, calls = 0;
   const realTimeout = globalThis.setTimeout;
   globalThis.setTimeout = (fn) => realTimeout(fn, 0);   // skip the 20 s pause
@@ -215,11 +218,11 @@ test("downloads go one at a time, retry once on Open-Meteo's per-minute limit, a
           json: () => Promise.resolve(limited ? { error: true, reason: "Minutely API request limit exceeded" } : { elevation: Array(n).fill(0) }) };
       });
     };
-    await L.fetchProfiles(ANC[0], ANC[1], ev.az - 4, ev.az + 4, fake);
+    await freshEngine().fetchProfiles(ANC[0], ANC[1], ev.az - 4, ev.az + 4, fake);
     assert.equal(most, 1, "one request at a time");
     assert.ok(calls >= 2, "retried after the 429");
     const bad = () => Promise.resolve({ ok: false, status: 400, json: () => Promise.resolve({ error: true, reason: "Latitude must be in range of -90 to 90°" }) });
-    await assert.rejects(L.fetchForecast([[61, -150]], "2026-11-20T23:00:00Z", bad), /Latitude must be in range/);
+    await assert.rejects(freshEngine().fetchForecast([[61, -150]], "2026-11-20T23:00:00Z", bad), /Latitude must be in range/);
   } finally { globalThis.setTimeout = realTimeout; }
 });
 
@@ -241,13 +244,140 @@ test("summer: the sunset arc through north doesn't wrap the wrong way", () => {
   assert.ok(L.nodesFor(ANC[0], ANC[1], r[0], r[1]).length < 400);
 });
 
-test("terrain from a local grid: no download, null outside it", () => {
-  const flat = () => 100;
-  const t = L.localProfiles(ANC[0], ANC[1], ev.az - 4, ev.az + 4, flat);
-  assert.equal(t.ground, 100);
-  assert.equal(t.at(ev.az, 120), 100);
-  assert.equal(t.at(ev.az, -40), 100, "behind you too");
-  assert.equal(L.localProfiles(ANC[0], ANC[1], ev.az - 4, ev.az + 4, () => null), null);
+// ---- alpenglow: does the sun's light get to a mountain crest? -------------------------------------------
+const kmFrom = (lat, lon) => Math.hypot((lat - ANC[0]) * 111, (lon - ANC[1]) * 111 * Math.cos(ANC[0] * Math.PI / 180));
+const crest = (f, h, alt, elevAt, beside) => L.lightAt(f, ANC[0], ANC[1], h, ev.az, alt, ev.ms, "auto", elevAt || (() => null), beside);
+
+test("a crest under a clear sky with nothing in the way is lit, also just after sunset", () => {
+  const f = forecastWith(() => 0, nodes);
+  assert.equal(crest(f, 1500, 1, () => 0), 1);
+  assert.equal(crest(f, 1500, 0), 1, "no terrain known: nothing in the way");
+  assert.ok(L.shadowHeight(0, 1) < 1500);
+  assert.equal(crest(f, 1500, -1, () => 0), 1, "above the Earth's shadow, over the sea");
+});
+
+test("cloud between the crest and the sun keeps the light off it", () => {
+  const bank = (cover) => forecastWith((lat, lon, layer) => (layer === "low" && kmFrom(lat, lon) > 80 && kmFrom(lat, lon) < 140 ? cover : 0), nodes);
+  assert.equal(crest(bank(100), 500, 0), 0, "a thick bank 110 km out, the ray 1.3 km up there");
+  assert.equal(crest(bank(55), 500, 0), 0.5, "broken cloud lets some through");
+  assert.equal(crest(bank(100), 500, 5), 1, "a higher sun shines over it");
+  assert.equal(crest(bank(100), 3500, 0), 1, "a high summit sees over it");
+});
+
+test("a higher range toward the sun shades the crest", () => {
+  const f = forecastWith(() => 0, nodes), range = (lat, lon) => (kmFrom(lat, lon) > 10 && kmFrom(lat, lon) < 15 ? 2000 : 0);
+  assert.equal(crest(f, 800, 1, range), 0);
+  assert.equal(crest(f, 800, 8, range), 1, "a higher sun clears it");
+  assert.equal(crest(f, 2500, 1, range), 1, "a higher crest looks over it");
+});
+
+test("where the crest's own path wasn't downloaded, the pin's ray beside it stands in", () => {
+  const f = forecastWith((lat, lon, layer) => (layer === "low" && kmFrom(lat, lon) > 80 && kmFrom(lat, lon) < 140 ? 100 : 0), nodes);
+  const east = [61.5, -140];   // far outside the downloaded fan
+  const at = (beside) => L.lightAt(f, east[0], east[1], 500, ev.az, 0, ev.ms, "auto", () => null, beside);
+  assert.equal(at((km) => L.dest(ANC[0], ANC[1], ev.az, km)), 0);
+  assert.equal(at(null), 1, "nothing known: nothing in the way");
+});
+
+// ---- downloads: Open-Meteo's free limit is 600 calls a minute and every point counts ------------------
+
+/** A fake Open-Meteo that notes the points it was asked for. */
+function meteoCounter() {
+  const asked = [];
+  const fetch = (url) => {
+    const q = new URL(url).searchParams, lats = q.get("latitude").split(","), lons = q.get("longitude").split(",");
+    lats.forEach((la, i) => asked.push(la + "," + lons[i]));
+    if (url.includes("/elevation")) return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ elevation: lats.map(() => 700) }) });
+    const time = [q.get("start_date") + "T00:00", q.get("end_date") + "T23:00"];
+    const entry = { hourly: { time, ...Object.fromEntries(L.MODELS.flatMap((m) => ["low", "mid", "high"].map((l) => [`cloud_cover_${l}_${m}`, [30, 30]]))) } };
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(lats.length === 1 ? entry : lats.map(() => entry)) });
+  };
+  return { asked, fetch, take: () => asked.splice(0) };
+}
+const DAY = "2026-11-20T23:00:00Z";
+
+test("a second check downloads only the points it doesn't have yet", async () => {
+  const E = freshEngine(), net = meteoCounter();
+  await E.fetchForecast([[61, -150], [61, -149.75]], DAY, net.fetch);
+  assert.equal(net.take().length, 2);
+  const again = await E.fetchForecast([[61, -150], [61, -149.75]], DAY, net.fetch);
+  assert.deepEqual(net.take(), [], "same points: no download");
+  assert.equal(again.nodeCover("61.00,-150.00", "low", Date.parse("2026-11-20T12:00:00Z"), "auto"), 30, "but still a full forecast");
+  const moved = await E.fetchForecast([[61, -149.75], [61, -149.5]], DAY, net.fetch);
+  assert.deepEqual(net.take(), ["61,-149.5"]);
+  assert.deepEqual(Object.keys(moved.nodes).sort(), ["61.00,-149.50", "61.00,-149.75"]);
+});
+
+test("kept points are for that day only, and for an hour", async () => {
+  const E = freshEngine(), net = meteoCounter(), realNow = Date.now;
+  try {
+    await E.fetchForecast([[61, -150]], DAY, net.fetch);
+    net.take();
+    await E.fetchForecast([[61, -150]], "2026-11-21T18:00:00Z", net.fetch);
+    assert.equal(net.take().length, 1, "another day");
+    Date.now = () => realNow() + 59 * 60000;
+    await E.fetchForecast([[61, -150]], DAY, net.fetch);
+    assert.equal(net.take().length, 0, "59 minutes later");
+    Date.now = () => realNow() + 61 * 60000;
+    await E.fetchForecast([[61, -150]], DAY, net.fetch);
+    assert.equal(net.take().length, 1, "61 minutes later: a newer forecast may be out");
+  } finally { Date.now = realNow; }
+});
+
+test("the Pro server's points and the free ones are kept apart", async () => {
+  const E = freshEngine(), net = meteoCounter();
+  await E.fetchForecast([[61, -150]], DAY, net.fetch);
+  E.configure({ forecast: "https://pro.test/forecast", elevation: "https://pro.test/elevation" });
+  await E.fetchForecast([[61, -150]], DAY, net.fetch);
+  assert.equal(net.asked.length, 2);
+});
+
+test("a check nobody is waiting for any more stops downloading, and keeps what it got", async () => {
+  const E = freshEngine(), net = meteoCounter();
+  const pts = Array.from({ length: 250 }, (_, i) => [55 + (i % 25) * 0.25, -160 + Math.floor(i / 25) * 0.25]);
+  await assert.rejects(E.fetchForecast(pts, DAY, net.fetch, () => net.asked.length < 100), /moved/);
+  assert.equal(net.take().length, 100, "one batch of three");
+  await E.fetchForecast(pts, DAY, net.fetch);
+  assert.equal(net.take().length, 150, "only the rest");
+});
+
+test("terrain the app already has is never downloaded; the rest is, once", async () => {
+  const E = freshEngine(), net = meteoCounter();
+  const all = await E.fetchProfiles(ANC[0], ANC[1], ev.az - 4, ev.az + 4, net.fetch, () => 100);
+  assert.deepEqual(net.take(), [], "all inside the app's own terrain");
+  assert.equal(all.ground, 100);
+  assert.equal(all.at(ev.az, 120), 100);
+  assert.equal(all.at(ev.az, -40), 100, "behind you too");
+  const west = (lat, lon) => (lon < -153.3 ? null : 100);   // the app's terrain ends at 153.3° W
+  const part = await E.fetchProfiles(ANC[0], ANC[1], ev.az - 4, ev.az + 4, net.fetch, west);
+  const asked = net.take();
+  assert.ok(asked.length > 0 && asked.length < 100, asked.length);
+  assert.ok(asked.every((p) => +p.split(",")[1] < -153.3), "only points outside it");
+  assert.equal(part.at(ev.az, 60), 100);
+  assert.equal(part.at(ev.az, 300), 700, "downloaded beyond it");
+  await E.fetchProfiles(ANC[0], ANC[1], ev.az - 4, ev.az + 4, net.fetch, west);
+  assert.deepEqual(net.take(), [], "the ground doesn't change: kept");
+});
+
+test("a per-minute limit is waited out; an hourly or daily one is reported at once", async () => {
+  const realTimeout = globalThis.setTimeout, waits = [];
+  globalThis.setTimeout = (fn, ms) => { waits.push(ms); return realTimeout(fn, 0); };
+  try {
+    const limited = (reason, times) => {
+      const net = meteoCounter(); let n = 0;
+      return Object.assign((url) => (n++ < times
+        ? Promise.resolve({ ok: false, status: 429, json: () => Promise.resolve({ error: true, reason }) }) : net.fetch(url)), { calls: () => n });
+    };
+    const minute = limited("Minutely API request limit exceeded. Please try again in one minute.", 3);
+    await freshEngine().fetchForecast([[61, -150]], DAY, minute);
+    assert.ok(waits.reduce((a, b) => a + b, 0) >= 60000, `waited a full minute: ${waits}`);
+    const hour = limited("Hourly API request limit exceeded. Please try again in the next hour.", 99);
+    await assert.rejects(freshEngine().fetchForecast([[61, -150]], DAY, hour), /Hourly/);
+    assert.equal(hour.calls(), 1);
+    const day = limited("Daily API request limit exceeded. Please try again tomorrow.", 99);
+    await assert.rejects(freshEngine().fetchForecast([[61, -150]], DAY, day), /Daily/);
+    assert.equal(day.calls(), 1);
+  } finally { globalThis.setTimeout = realTimeout; }
 });
 
 test("a pin needs a modest number of forecast points", () => {

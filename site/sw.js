@@ -4,7 +4,7 @@
  * Forecast data is network-first, falling back to the last copy, so the last map opens with no signal.
  * Never cached: grid.json (12 MB, only for the alert runner), map tiles (OpenStreetMap's policy) and the
  * per-spot forecast the light check downloads from Open-Meteo (another site; fetched fresh). */
-var VERSION = "skyfire-v24";
+var APP = "skyfire-", VERSION = APP + "v25";
 var SHELL = ["./", "index.html", "install.html", "lightcheck.js", "panorama.js", "moon.js", "pro.js", "pro.html", "terms.html", "privacy.html", "app.js", "style.css", "manifest.webmanifest", "logo.png",
   "vendor/leaflet/leaflet.css", "vendor/leaflet/leaflet.js",
   "assets/basemap.json", "assets/hillshade.png", "assets/denali_los.json", "assets/terrain.json", "assets/terrain.bin", "assets/peaks.json",
@@ -15,9 +15,11 @@ self.addEventListener("install", function (e) {
   e.waitUntil(caches.open(SHELL_CACHE).then(function (c) { return c.addAll(SHELL); }).then(function () { return self.skipWaiting(); }));
 });
 
+// Clear SkyFire's own old copies only: other apps on this address (Wild Ice) keep theirs in the same store.
 self.addEventListener("activate", function (e) {
   e.waitUntil(caches.keys().then(function (keys) {
-    return Promise.all(keys.filter(function (k) { return k.indexOf(VERSION) !== 0; }).map(function (k) { return caches.delete(k); }));
+    return Promise.all(keys.filter(function (k) { return k.indexOf(APP) === 0 && k !== SHELL_CACHE && k !== DATA_CACHE; })
+      .map(function (k) { return caches.delete(k); }));
   }).then(function () { return self.clients.claim(); }));
 });
 

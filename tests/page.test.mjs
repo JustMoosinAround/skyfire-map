@@ -32,11 +32,13 @@ function freshIndex() {
 // A fake Open-Meteo: cover(lat, lon, layer, model) -> %, for every hour of the requested days.
 const CLEAR = () => 0;
 const FLAT = () => 0;
-function meteoRoute(cover, status = 200, elevation = FLAT) {
+function meteoRoute(cover, status = 200, elevation = FLAT, log = null) {
   return async (route) => {
-    if (status !== 200) return route.fulfill({ status, body: "error" });
+    const now = typeof status === "function" ? await status() : status;   // a function can change its mind, or wait
+    if (now !== 200) return route.fulfill({ status: now, body: "error" });
     const url = new URL(route.request().url()), q = url.searchParams;
     const lats = q.get("latitude").split(",").map(Number), lons = q.get("longitude").split(",").map(Number);
+    if (log) lats.forEach((lat, i) => log.push(url.pathname.split("/").pop() + " " + lat + "," + lons[i]));
     if (url.pathname === "/v1/elevation") {
       return route.fulfill({ status: 200, contentType: "application/json",
         body: JSON.stringify({ elevation: lats.map((lat, i) => elevation(lat, lons[i])) }) });
@@ -62,13 +64,24 @@ const PRO_KEY = "sf_0123456789abcdef0123456789abcdef_AAAAAAAAAAAAAAAAAAAAAA";
 function proIndex(extra = {}) {
   return { ...freshIndex(), pro: { enabled: true, api: PRO_API, price_month: "$4.99", price_year: "$29", trial_days: 7, tiles_url: "", ...extra } };
 }
-async function serve(page, { index = freshIndex(), indexStatus = 200, meteo = CLEAR, meteoStatus = 200, elevation = FLAT, proStatus = "active", proLog = null } = {}) {
+/** The app's own terrain (assets/terrain.bin) rebuilt from the test's elevation(lat, lon). */
+function terrainBin(elevation) {
+  const m = JSON.parse(readFileSync(join(SITE, "assets", "terrain.json"), "utf8")), data = new Int16Array(m.rows * m.cols);
+  for (let r = 0; r < m.rows; r++) for (let c = 0; c < m.cols; c++) {
+    data[r * m.cols + c] = elevation(m.lat0 + (m.lat1 - m.lat0) * r / (m.rows - 1), m.lon0 + (m.lon1 - m.lon0) * c / (m.cols - 1));
+  }
+  return Buffer.from(data.buffer);
+}
+/** `files`: test copies of files under data/, by name. `meteoLog`: collects every point asked of Open-Meteo.
+ * `elevation`: a made-up ground, used for the app's own terrain too (the real one when left out). */
+async function serve(page, { index = freshIndex(), indexStatus = 200, meteo = CLEAR, meteoStatus = 200, elevation = null, proStatus = "active", proLog = null,
+  files = {}, meteoLog = null } = {}) {
   await page.route(/tile\.openstreetmap\.org/, (r) => r.abort());
   await page.route(/gibs\.earthdata\.nasa\.gov/, (r) => r.abort());
   await page.route(/basemap\.nationalmap\.gov/, (r) => r.abort());
   await page.route(/ibasemaps-api\.arcgis\.com/, (r) => r.abort());
-  await page.route(/api\.open-meteo\.com/, meteoRoute(meteo, meteoStatus, elevation));
-  const meteoFake = meteoRoute(meteo, meteoStatus, elevation);
+  const meteoFake = meteoRoute(meteo, meteoStatus, elevation || FLAT, meteoLog);
+  await page.route(/api\.open-meteo\.com/, meteoFake);
   await page.route(`${PRO_API}/**`, async (route) => {
     const req = route.request(), url = new URL(req.url()), auth = req.headers()["authorization"] || "";
     if (proLog) proLog.push(req.method() + " " + url.pathname + (auth ? " auth" : ""));
@@ -107,6 +120,9 @@ async function serve(page, { index = freshIndex(), indexStatus = 200, meteo = CL
       if (indexStatus !== 200) return route.fulfill({ status: indexStatus, body: "error" });
       return route.fulfill({ status: 200, contentType: TYPES[".json"], body: JSON.stringify(index) });
     }
+    const own = files[path.replace(/^\/data\//, "")];
+    if (own) return route.fulfill({ status: 200, contentType: TYPES[".json"], body: JSON.stringify(own) });
+    if (elevation && path === "/assets/terrain.bin") return route.fulfill({ status: 200, body: terrainBin(elevation) });
     const file = path.startsWith("/data/")
       ? join(FIXTURES, normalize(path.slice(6)))
       : join(SITE, normalize(path.slice(1)));
@@ -140,7 +156,77 @@ async function inLayers(page, act) {
   await page.locator("#layer-close").click();
 }
 const pickMap = (page, name) => inLayers(page, (sheet) => sheet.getByRole("radio", { name }).click());
+/** Tap the map at a place, and wait for its popup. */
+async function tapMap(page, lat, lon) {
+  const pt = await page.evaluate((q) => { window.skyMap.setView(q, window.skyMap.getZoom(), { animate: false }); return window.skyMap.latLngToContainerPoint(q); }, [lat, lon]);
+  const box = await page.locator("#map").boundingBox();
+  await page.mouse.click(box.x + pt.x, box.y + pt.y);
+  await page.locator(".leaflet-popup-content").waitFor({ timeout: 3000 });
+}
 const toggleOverlay = (page, id) => inLayers(page, (sheet) => sheet.locator("#" + id).click());
+
+/** Drag the panorama round until it faces away from the sun. */
+async function turnFromSun(page) {
+  const cv = page.locator("#pano");
+  await cv.scrollIntoViewIfNeeded();
+  const box = await cv.boundingBox(), y = box.y + box.height / 2;
+  const off = async () => {
+    const az = +/^(\d+)°/.exec(await page.locator("#pano-caption").textContent())[1];
+    const sun = +(await page.locator("#map").getAttribute("data-sun")).split("@")[0];
+    return Math.abs(((az - sun + 540) % 360) - 180);
+  };
+  for (let k = 0; k < 30 && (await off()) < 150; k++) {
+    await page.mouse.move(box.x + box.width * 0.9, y);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width * 0.1, y, { steps: 3 });
+    await page.mouse.up();
+  }
+  assert.ok(await off() >= 150, "turned round");
+}
+
+/** The fixture index with a Sunrise map too: the sunset file, moved to the next morning. */
+const SUNRISE = "2026-11-04T18:05:00Z";
+function withSunrise(over = {}) {
+  const index = { ...freshIndex(), ...over }, set = index.tabs.find((t) => t.id === "sunset");
+  return { ...index, tabs: [...index.tabs, { ...set, id: "sunrise", label: "Sunrise", when: SUNRISE, file: "sunrise.json" }] };
+}
+const SUNRISE_FILES = { "sunrise.json": { ...fixture("sunset.json"), when: SUNRISE } };
+/** An index with sunrise, sunset (sooner first), aurora and Denali maps, as one run would publish it. */
+function threeMaps({ updated, sunrise, sunset }) {
+  const by = Object.fromEntries(INDEX.tabs.map((t) => [t.id, t]));
+  const plus = (iso, h) => new Date(Date.parse(iso) + h * 3600e3).toISOString().replace(".000", "");
+  const sky = [["sunrise", "Sunrise", sunrise], ["sunset", "Sunset", sunset]].map(([id, label, when]) =>
+    ({ ...by.sunset, id, label, when, until: plus(when, 1), file: `${id}.json` })).sort((a, b) => a.when.localeCompare(b.when));
+  return { ...INDEX, updated, tabs: [...sky, { ...by.aurora, when: plus(updated, 12), until: plus(updated, 18) },
+    { ...by.denali, when: updated, until: plus(updated, 40) }] };
+}
+/** The map files of the same run. */
+function filesFor(index) {
+  const out = {};
+  for (const t of index.tabs) {
+    const f = fixture(t.id === "sunrise" ? "sunset.json" : `${t.id}.json`);
+    out[t.file] = { ...f, when: t.when, updated: index.updated };
+    if (f.hours) out[t.file].hours = f.hours.map((_, i) => new Date(Date.parse(t.when) + i * 3600e3).toISOString().replace(".000", ""));
+  }
+  return out;
+}
+/** Leave the app (another app in front), and come back to it at `back`. */
+async function away(page, back) {
+  const show = (hidden) => page.evaluate((h) => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => h });
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => (h ? "hidden" : "visible") });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+  await show(true);
+  await page.clock.setFixedTime(back);
+  await show(false);
+}
+/** Drag the pin somewhere (as Leaflet reports a finished drag). */
+const movePinTo = (page, lat, lon) => page.evaluate(([la, lo]) => {
+  let p = null;
+  window.skyMap.eachLayer((l) => { if (l.options && l.options.pane === "pin") p = l; });
+  p.fire("dragstart"); p.setLatLng([la, lo]); p.fire("drag"); p.fire("dragend");
+}, [lat, lon]);
 
 /** The fixture dot drawn on top: highest q, last in file order among ties. */
 function topDot(file) {
@@ -214,6 +300,28 @@ const cases = {
     assert.deepEqual(errors, []);
   },
 
+  async "only the OpenStreetMap layer is turned dark; Topo and Satellite keep their colours"(vp) {
+    const { page } = await open(vp, { index: { ...freshIndex(), esri_key: "test_key-1.x" } });
+    await waitDots(page);
+    await page.evaluate(() => window.skyMap.setZoom(10, { animate: false }));
+    // every filter between a tile layer and the page
+    const filters = (cls) => page.evaluate((c) => {
+      const out = [];
+      for (let e = document.querySelector(".leaflet-tile-pane ." + c); e && e !== document.body; e = e.parentElement) {
+        const f = getComputedStyle(e).filter;
+        if (f !== "none") out.push(f);
+      }
+      return document.querySelector(".leaflet-tile-pane ." + c) ? out.join(" ") : "no such layer";
+    }, cls);
+    assert.match(await filters("osm-tiles"), /invert\(1\)/);
+    for (const [name, cls] of [["Topo", "base-topo"], ["Satellite", "base-satellite"]]) {
+      await inLayers(page, (sheet) => sheet.getByRole("radio", { name }).click());
+      const f = await filters(cls);
+      assert.match(f, /brightness/, name);
+      assert.doesNotMatch(f, /invert|hue-rotate/, name);
+    }
+  },
+
   async "base maps: Esri satellite when the site has a key"(vp) {
     const tiles = [];
     const { page, errors } = await open(vp, { index: { ...freshIndex(), esri_key: "AAPTtest_key-1" } });
@@ -282,6 +390,20 @@ const cases = {
     assert.ok(text.includes(`Sunset: ${dot[7].chance}% chance`), text);
   },
 
+  async "popup: a cloudy spot with a real chance isn't called blocked or poor"(vp) {
+    const under = { index: { ...freshIndex(), legend: { ...INDEX.legend, sky: [...INDEX.legend.sky, ["under", "#B07C97", "Light may get under the cloud"]] } },
+      files: { "sunset.json": { ...fixture("sunset.json"), dots: fixture("sunset.json").dots.map((d) =>
+        [d[0], d[1], "under", "#B07C97", 0.17, null, false, { block: 79, canvas: 45, chance: 50 }]) } } };
+    const { page } = await open(vp, under);
+    await waitDots(page);
+    await tapMap(page, 61.3, -149.6);
+    const popup = page.locator(".leaflet-popup-content"), text = await popup.innerText();
+    assert.ok(text.includes("Sunset: 50% chance") && text.includes("Light may get under the cloud"), text);
+    assert.ok(!/Poor|Blocked/.test(text), text);
+    assert.notEqual(await popup.locator(".pop-swatch").evaluate((e) => e.style.background), "rgb(176, 124, 151)",
+      "the page's own colour for this kind, not the alert picture's");
+  },
+
   async "night popup has no grade word"(vp) {
     const { page } = await open(vp);
     await waitDots(page);
@@ -321,6 +443,148 @@ const cases = {
     assert.equal(await banner.isVisible(), true);
     assert.match(await banner.textContent(), /Out of date \(updated .*\)/);
     assert.equal(await page.locator("#map").getAttribute("data-opacity"), "0.4");
+  },
+
+  // ---- never an old forecast shown as the current one. Times: Tue Nov 3 2026, Alaska = UTC-9 ----
+  async "opens on the next map, not on one that is over"(vp) {
+    // Wed 11:30 AM: the last run was at 5:07 AM, its sunrise (9:05 AM) is over, the sunset is still ahead.
+    const index = threeMaps({ updated: "2026-11-04T14:07:00Z", sunrise: "2026-11-04T18:05:00Z", sunset: "2026-11-05T01:49:00Z" });
+    const files = filesFor(index), fixedTime = Date.parse("2026-11-04T20:30:00Z");
+    let { page, context } = await open(vp, { index, files, fixedTime });
+    await waitDots(page);
+    assert.equal(await activeTab(page), "Sunset");
+    await context.close();
+    ({ page, context } = await open(vp, { index, files, fixedTime, init: () => localStorage.setItem("skymap.tab", "sunrise") }));
+    await waitDots(page);
+    assert.equal(await activeTab(page), "Sunset", "also when Sunrise was the last map you picked");
+    await pickMap(page, "Sunrise");
+    await page.waitForSelector('#map[data-tab="sunrise"][data-dots]');   // still there if you ask for it
+    await context.close();
+    ({ page } = await open(vp, { index, files, fixedTime: Date.parse("2026-11-04T18:40:00Z") }));
+    await waitDots(page);
+    assert.equal(await activeTab(page), "Sunrise", "35 min after sunrise the glow isn't over");
+  },
+
+  async "Denali View starts at the current hour, and Best is never a past one"(vp) {
+    const { page } = await open(vp, { fixedTime: Date.parse("2026-11-03T20:20:00Z") });   // hours: 10, 11 AM, 12 PM; now 11:20 AM
+    await waitDots(page);
+    await pickMap(page, "Denali View");
+    await page.waitForSelector("#map[data-denali]");
+    const chips = page.locator("#hours .hour");
+    assert.deepEqual(await chips.allTextContents(), ["Tue11 AM", "12 PM"]);
+    assert.equal(await chips.first().getAttribute("aria-pressed"), "true");
+    assert.match(await page.locator(".sun-head").textContent(), /Tue 11 AM$/);
+    assert.match(await page.locator("#when").textContent(), /^Denali View Tue Nov 3, 11:00 AM · /);
+    assert.doesNotMatch(await page.locator("#sunbox").textContent(), /Best: Tue 10 AM/);   // 10 AM was the clear one
+    await chips.nth(1).click();
+    assert.equal(await chips.nth(1).getAttribute("aria-pressed"), "true");
+    assert.match(await page.locator(".sun-head").textContent(), /Tue 12 PM$/);
+    assert.match(await page.locator("#when").textContent(), /^Denali View Tue Nov 3, 12:00 PM · /);
+  },
+
+  async "coming back to the app loads the newer forecast"(vp) {
+    const index = threeMaps({ updated: "2026-11-03T22:07:00Z", sunset: "2026-11-04T01:51:00Z", sunrise: "2026-11-04T18:05:00Z" });
+    const files = filesFor(index);
+    const { page, errors } = await open(vp, { index, files, fixedTime: Date.parse("2026-11-03T23:00:00Z") });
+    await waitDots(page);
+    assert.match(await page.locator("#when").textContent(), /^Sunset Tue Nov 3, 4:51 PM · updated 1:07 PM AK$/);
+    // Overnight a new run is published; the app is opened again at 7 AM without a reload.
+    const next = threeMaps({ updated: "2026-11-04T14:07:00Z", sunrise: "2026-11-04T18:05:00Z", sunset: "2026-11-05T01:49:00Z" });
+    Object.assign(index, next); Object.assign(files, filesFor(next));
+    await away(page, Date.parse("2026-11-04T16:00:00Z"));
+    await page.waitForFunction(() => /updated 5:07 AM AK$/.test(document.querySelector("#when").textContent));
+    await waitDots(page);
+    assert.match(await page.locator("#when").textContent(), /^Sunrise Wed Nov 4, 9:05 AM/, "the next map, not last night's sunset");
+    assert.equal(await page.locator("#tabs [role=radio]").count(), 4, "one button per map");
+    assert.equal(await page.locator("#stale").isVisible(), false);
+    assert.deepEqual(errors, []);
+  },
+
+  async "coming back with no newer forecast says how old it is, with the date"(vp) {
+    const index = threeMaps({ updated: "2026-11-03T22:07:00Z", sunset: "2026-11-04T01:51:00Z", sunrise: "2026-11-04T18:05:00Z" });
+    const { page } = await open(vp, { index, files: filesFor(index), fixedTime: Date.parse("2026-11-03T23:00:00Z") });
+    await waitDots(page);
+    assert.equal(await page.locator("#stale").isVisible(), false);
+    await away(page, Date.parse("2026-11-04T16:00:00Z"));   // 18 h after the run
+    await page.waitForFunction(() => !document.querySelector("#stale").hidden);
+    assert.match(await page.locator("#stale").textContent(), /Out of date \(updated Tue Nov 3, 1:07 PM\)/);
+    assert.equal(await page.locator("#map").getAttribute("data-opacity"), "0.4");
+    await page.waitForFunction(() => /^Sunrise .* · updated Tue Nov 3, 1:07 PM AK$/.test(document.querySelector("#when").textContent));
+  },
+
+  async "Denali View keeps the hour you picked when a new run comes in, and drops hours gone by"(vp) {
+    const times = { sunset: "2026-11-04T01:51:00Z", sunrise: "2026-11-04T18:05:00Z" };
+    const index = threeMaps({ updated: "2026-11-03T19:00:00Z", ...times }), files = filesFor(index);   // hours 10, 11 AM, 12 PM
+    const { page } = await open(vp, { index, files, fixedTime: Date.parse("2026-11-03T19:10:00Z") });
+    await waitDots(page);
+    await pickMap(page, "Denali View");
+    const chips = page.locator("#hours .hour");
+    await chips.nth(2).click();   // 12 PM
+    const next = threeMaps({ updated: "2026-11-03T20:00:00Z", ...times });   // hours 11 AM, 12, 1 PM
+    Object.assign(index, next); Object.assign(files, filesFor(next));
+    await away(page, Date.parse("2026-11-03T20:10:00Z"));
+    await page.waitForFunction(() => /updated 11:00 AM AK$/.test(document.querySelector("#when").textContent) && document.querySelector("#map").dataset.denali);
+    assert.deepEqual(await chips.allTextContents(), ["Tue11 AM", "12 PM", "1 PM"]);
+    assert.match(await page.locator(".sun-head").textContent(), /Tue 12 PM$/, "still noon");
+    await away(page, Date.parse("2026-11-03T22:10:00Z"));   // 1:10 PM, no new run
+    await page.waitForFunction(() => document.querySelectorAll("#hours .hour").length === 1);
+    assert.match(await page.locator(".sun-head").textContent(), /Tue 1 PM$/);
+  },
+
+  async "a quick look at another app changes nothing"(vp) {
+    const index = threeMaps({ updated: "2026-11-04T14:07:00Z", sunrise: "2026-11-04T18:05:00Z", sunset: "2026-11-05T01:49:00Z" });
+    const { page } = await open(vp, { index, files: filesFor(index), fixedTime: Date.parse("2026-11-04T20:30:00Z") });
+    await waitDots(page);
+    await pickMap(page, "Sunrise");   // over, but asked for
+    await page.waitForSelector('#map[data-tab="sunrise"][data-dots]');
+    await away(page, Date.parse("2026-11-04T20:32:00Z"));
+    await page.waitForTimeout(300);
+    assert.equal(await activeTab(page), "Sunrise");
+  },
+
+  async "an older map under a newer date says so, and shows its own date"(vp) {
+    // No signal: the phone has the new index, but its copy of the map is yesterday's.
+    const index = threeMaps({ updated: "2026-11-04T22:07:00Z", sunset: "2026-11-05T01:49:00Z", sunrise: "2026-11-05T18:08:00Z" });
+    const old = threeMaps({ updated: "2026-11-03T22:07:00Z", sunset: "2026-11-04T01:51:00Z", sunrise: "2026-11-04T18:05:00Z" });
+    const files = { ...filesFor(index), "sunset.json": filesFor(old)["sunset.json"] };
+    const { page } = await open(vp, { index, files, fixedTime: Date.parse("2026-11-04T23:00:00Z") });
+    await waitDots(page);
+    assert.match(await page.locator("#stale").textContent(), /older forecast \(updated Tue Nov 3, 1:07 PM\)/);
+    assert.equal(await page.locator("#stale").isVisible(), true);
+    assert.equal(await page.locator("#map").getAttribute("data-opacity"), "0.4");
+    assert.match(await page.locator("#when").textContent(), /^Sunset Tue Nov 3, 4:51 PM · updated Tue Nov 3, 1:07 PM AK$/);
+    await pickMap(page, "Sunrise");   // this one is the new one
+    await page.waitForSelector('#map[data-tab="sunrise"][data-dots]');
+    assert.equal(await page.locator("#stale").isVisible(), false);
+    assert.equal(await page.locator("#map").getAttribute("data-opacity"), "0.92");
+    // back in signal
+    Object.assign(files, filesFor(index));
+    await pickMap(page, "Sunset");
+    await page.waitForFunction(() => !document.querySelector("#stale").hidden);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await page.waitForFunction(() => document.querySelector("#stale").hidden);
+    assert.match(await page.locator("#when").textContent(), /^Sunset Wed Nov 4, 4:49 PM · updated 1:07 PM AK$/);
+  },
+
+  async "an older map from before files carried their run is caught by its date"(vp) {
+    const index = threeMaps({ updated: "2026-11-04T22:07:00Z", sunset: "2026-11-05T01:49:00Z", sunrise: "2026-11-05T18:08:00Z" });
+    const files = { ...filesFor(index), "sunset.json": fixture("sunset.json") };   // Tue Nov 3, no "updated"
+    const { page } = await open(vp, { index, files, fixedTime: Date.parse("2026-11-04T23:00:00Z") });
+    await waitDots(page);
+    assert.match(await page.locator("#stale").textContent(), /older forecast \(for Tue Nov 3, 4:51 PM\)/);
+  },
+
+  async "a map newer than the page's index brings the new index in"(vp) {
+    const index = threeMaps({ updated: "2026-11-03T22:07:00Z", sunset: "2026-11-04T01:51:00Z", sunrise: "2026-11-04T18:05:00Z" });
+    const files = filesFor(index);
+    const { page } = await open(vp, { index, files, fixedTime: Date.parse("2026-11-04T04:00:00Z") });
+    await page.waitForSelector("#map[data-dots]");
+    const next = threeMaps({ updated: "2026-11-04T04:10:00Z", sunrise: "2026-11-04T18:05:00Z", sunset: "2026-11-05T01:49:00Z" });
+    Object.assign(index, next); Object.assign(files, filesFor(next));
+    await pickMap(page, "Denali View");
+    await page.waitForFunction(() => /updated 7:10 PM AK$/.test(document.querySelector("#when").textContent));
+    assert.equal(await activeTab(page), "Denali View");
+    assert.equal(await page.locator("#stale").isVisible(), false);
   },
 
   async "tab error state"(vp) {
@@ -603,6 +867,82 @@ const cases = {
     assert.deepEqual(errors, []);
   },
 
+  async "light check: a small move or a switch back downloads only what's missing"(vp) {
+    const meteoLog = [];
+    const { page } = await open(vp, { index: withSunrise(), files: SUNRISE_FILES, meteoLog });
+    const ready = () => page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    await waitDots(page);
+    await ready();
+    const first = meteoLog.splice(0).length;
+    assert.ok(first > 150 && first < 330, `first check: ${first} points`);   // was ~440: the app's own terrain counts now
+    await movePinTo(page, 61.25, -149.85);
+    await ready();
+    const moved = meteoLog.splice(0).length;
+    assert.ok(moved < 100, `a 4 km move: ${moved} points`);
+    await pickMap(page, "Sunrise");
+    await page.waitForSelector('#map[data-tab="sunrise"][data-light="ready"]', { timeout: 10000 });
+    meteoLog.length = 0;
+    await pickMap(page, "Sunset");
+    await page.waitForSelector('#map[data-tab="sunset"][data-light="ready"]', { timeout: 10000 });
+    assert.deepEqual(meteoLog, [], "back to a checked sunset: nothing to download");
+  },
+
+  async "light check: nothing of the last spot stays while the next one loads or fails"(vp) {
+    let hold = null, status = 200;
+    const rainy = (lat, lon, layer) => (layer === "rain" ? 2 : layer === "low" && lon < -151.2 ? 100 : 0);
+    const { page, errors } = await open(vp, { meteo: rainy, meteoStatus: async () => { await hold; return status; } });
+    const ready = () => page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 });
+    await waitDots(page);
+    await ready();
+    await page.locator("#light-more").click();
+    await page.waitForSelector("#pano[data-drawn]");
+    await page.waitForSelector("#section[data-drawn]");
+    const shown = () => page.evaluate(() => {
+      const ink = (id) => { const c = document.getElementById(id); return c.getContext("2d").getImageData(0, 0, c.width || 1, c.height || 1).data.some((v) => v > 0); };
+      const text = (id) => document.getElementById(id).textContent;
+      let ray = 0;
+      window.skyMap.eachLayer((l) => { if (l.options && l.options.pane === "sun" && (l.options.color === "#ff9b5c" && !l.options.band || l.options.icon && l.options.icon.options.className === "ray-label")) ray++; });
+      return { ray, pano: ink("pano"), section: ink("section"), rain: document.querySelectorAll("#rain-bar i").length > 0, info: text("light-info"), rings: text("light-rings"),
+        models: text("light-models"), panoCap: text("pano-caption"), sectionCap: text("section-caption"), verdict: document.getElementById("map").dataset.verdict || "" };
+    });
+    const none = { ray: 0, pano: false, section: false, rain: false, info: "", rings: "", models: "", panoCap: "", sectionCap: "", verdict: "" };
+    const before = await shown();
+    for (const k of Object.keys(none)) assert.ok(before[k], `${k} shown for the first spot`);
+    // still downloading the next spot
+    let go; hold = new Promise((r) => { go = r; });
+    await movePinTo(page, 62.6, -150.0);
+    assert.equal(await page.locator("#map").getAttribute("data-light"), "loading");
+    assert.deepEqual(await shown(), none, "while loading");
+    go(); hold = null;
+    await ready();
+    assert.ok((await shown()).pano, "drawn again for the new spot");
+    // a download that fails
+    status = 500;
+    await movePinTo(page, 60.2, -147.0);
+    await page.waitForSelector('#map[data-light="error"]', { timeout: 10000 });
+    assert.deepEqual(await shown(), none, "after a failure");
+    assert.deepEqual(errors, []);
+  },
+
+  async "panorama turns to the sun when switching between sunset and sunrise"(vp) {
+    const { page } = await open(vp, { index: withSunrise(), files: SUNRISE_FILES });
+    const facing = async (tab) => {
+      await page.waitForSelector(`#map[data-tab="${tab}"][data-light="ready"]`, { timeout: 10000 });
+      await page.waitForSelector("#pano[data-drawn]");
+      const az = +/^(\d+)°/.exec(await page.locator("#pano-caption").textContent())[1];
+      const sun = +(await page.locator("#map").getAttribute("data-sun")).split("@")[0];
+      return { az, sun, off: Math.abs(((az - sun + 540) % 360) - 180) };
+    };
+    const set = await facing("sunset");
+    assert.ok(set.off < 5, JSON.stringify(set));
+    await pickMap(page, "Sunrise");
+    const rise = await facing("sunrise");
+    assert.ok(rise.sun < 180 && rise.off < 5, `faces the sunrise: ${JSON.stringify(rise)}`);
+    await pickMap(page, "Sunset");
+    const back = await facing("sunset");
+    assert.ok(back.off < 5, `faces the sunset again: ${JSON.stringify(back)}`);
+  },
+
   async "light check: download failure says so"(vp) {
     const { page } = await open(vp, { meteoStatus: 500 });
     await waitDots(page);
@@ -714,6 +1054,26 @@ const cases = {
     });
     assert.ok(ink > 200, `ridge lines drawn (${ink} px)`);
     assert.deepEqual(errors, []);
+  },
+
+  async "panorama: no alpenglow on ridges toward the sun, or when cloud keeps the light off"(vp) {
+    const glow = async (page) => +(await page.locator("#pano").getAttribute("data-glow"));
+    const look = async (page) => { await page.waitForSelector('#map[data-light="ready"]', { timeout: 10000 }); await page.waitForSelector("#pano[data-drawn]", { timeout: 10000 }); };
+    const { page } = await open(vp);   // clear sky
+    await waitDots(page);
+    await look(page);
+    await page.locator("#light-slider").fill("88");   // ~2 min before sunset, facing it: the Alaska Range is a silhouette
+    assert.equal(await glow(page), 0, "ridges in front of the sun show their shaded side");
+    await turnFromSun(page);
+    assert.ok(await glow(page) > 0, "the Chugach behind you is lit");
+    await page.context().close();
+    const cloudy = await open(vp, { meteo: (lat, lon, layer) => (layer === "low" && lon < -151.2 ? 100 : 0) });
+    await waitDots(cloudy.page);
+    await look(cloudy.page);
+    await cloudy.page.locator("#light-slider").fill("88");
+    await turnFromSun(cloudy.page);
+    assert.equal(await glow(cloudy.page), 0, "a thick bank toward the sun keeps the light off the Chugach");
+    assert.ok(!/alpenglow/.test(await cloudy.page.locator("#pano-caption").textContent()));
   },
 
   async "panorama: alpenglow on sunlit ridges, and full screen"(vp) {

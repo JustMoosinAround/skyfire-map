@@ -111,7 +111,7 @@ main {
 .map { position: absolute; inset: 0; }
 .leaflet-container { background: var(--sea); font: inherit; font-size: 0.8125rem; }
 /* OpenStreetMap detail at close zoom, turned dark to match the base map. */
-.leaflet-tile-pane { filter: brightness(0.62) invert(1) hue-rotate(180deg) saturate(0.35) contrast(0.9); }
+.osm-tiles { filter: brightness(0.62) invert(1) hue-rotate(180deg) saturate(0.35) contrast(0.9); }
 .field { image-rendering: auto; }
 .leaflet-control-attribution { font-size: 0.6875rem; background: var(--panel) !important; color: var(--muted); }
 .leaflet-control-attribution a { color: inherit; }
@@ -343,7 +343,7 @@ main {
 .pano-btn:focus-visible { outline: 2px solid var(--fire); outline-offset: 2px; }
 @media (max-width: 480px) { .pano { height: 240px; } }
 .section { display: block; width: 100%; height: 200px; border-radius: 8px; background: #0b111b; }
-.section-caption { margin-top: 4px; color: var(--muted); font-size: 0.75rem; }
+.section-caption { margin-top: 4px; min-height: 1.4em; color: var(--muted); font-size: 0.75rem; }
 .light-more[aria-pressed="true"] { border-color: var(--fire); color: var(--text); }
 @media (max-width: 480px) { .section { height: 170px; } }
 .ray-label { color: var(--text); font-weight: 600; font-size: 0.68rem; text-shadow: 0 0 3px #000, 0 0 5px #000; white-space: nowrap; }

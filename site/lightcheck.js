@@ -29,6 +29,7 @@
   // Open-Meteo's free tier counts every point (600 a minute per user), so terrain is sampled sparingly:
   // three profiles across the window's azimuths, every 5 km out to 300 km (~180 points).
   var PROFILE_STEP_KM = 5, PROFILE_MAX_KM = 300, PROFILES = 3;
+  var HIGHEST_M = 6200;   // nothing on the ground is higher (Denali)
   var BEHIND_KM = 100;   // the Section view also shows this far behind you
 
   // ---- sun -------------------------------------------------------------------------------------
@@ -136,14 +137,21 @@
     return out;
   }
 
-  // GET JSON from Open-Meteo, one batch after another (not all at once), retrying once after a pause if
-  // the free per-minute limit is hit. Errors carry Open-Meteo's own reason.
-  function getJson(url, fetchFn) {
+  // GET JSON from Open-Meteo, one batch after another (not all at once). The free per-minute limit is waited
+  // out (a minute, in three tries); an hourly or daily one isn't. Errors carry Open-Meteo's own reason.
+  // `wanted` (optional) says whether anyone still waits for the answer: if not, nothing more is asked.
+  var RETRY_MS = 20000, RETRIES = 3;
+  function stillWanted(wanted) { if (wanted && !wanted()) throw new Error("The pin has moved on"); }
+  function getJson(url, fetchFn, wanted) {
     var attempt = function (n) {
+      stillWanted(wanted);
       return fetchFn(url).then(function (r) {
         return r.json().catch(function () { return {}; }).then(function (j) {
           if (r.ok) return j;
-          if (r.status === 429 && n === 0) return new Promise(function (res) { setTimeout(res, 20000); }).then(function () { return attempt(1); });
+          var reason = String((j && (j.reason || j.error)) || "");
+          if (r.status === 429 && n < RETRIES && !/hour|daily|today|tomorrow/i.test(reason)) {
+            return new Promise(function (res) { setTimeout(res, RETRY_MS); }).then(function () { return attempt(n + 1); });
+          }
           var e = new Error((j && j.reason) || ("HTTP " + r.status));
           e.status = r.status;
           throw e;
@@ -152,12 +160,29 @@
     };
     return attempt(0);
   }
-  function inSequence(urls, fetchFn) {
-    var out = [];
-    return urls.reduce(function (chain, u) {
-      return chain.then(function () { return getJson(u, fetchFn).then(function (j) { out.push(j); }); });
-    }, Promise.resolve()).then(function () { return out; });
+  // Ask for points in batches of 100: `url(batch)` makes the address, `got(batch, json)` takes each answer.
+  function inBatches(points, url, got, fetchFn, wanted) {
+    var batches = [];
+    for (var i = 0; i < points.length; i += 100) batches.push(points.slice(i, i + 100));
+    return batches.reduce(function (chain, b) {
+      return chain.then(function () { return getJson(url(b), fetchFn, wanted).then(function (j) { got(b, j); }); });
+    }, Promise.resolve());
   }
+
+  // What was already downloaded, so moving the pin a little, or going back and forth between sunrise and
+  // sunset, only asks for the points still missing: every point counts toward 600 calls a minute.
+  // Forecast points are kept for an hour (the models update every few hours), ground heights for good.
+  var KEEP_MS = 3600000, KEEP_MAX = 5000;
+  function Kept(ms) { this.ms = ms; this.map = {}; this.size = 0; }
+  Kept.prototype.get = function (key) {
+    var hit = this.map[key];
+    return hit && Date.now() - hit.at < this.ms ? hit.value : undefined;
+  };
+  Kept.prototype.put = function (key, value) {
+    if (!this.map[key] && ++this.size > KEEP_MAX) { this.map = {}; this.size = 1; }
+    this.map[key] = { at: Date.now(), value: value };
+  };
+  var keptNodes = new Kept(KEEP_MS), keptHeights = new Kept(Infinity);
 
   // Open-Meteo, same request as the SkyFire forecast runs, in batches. Resolves to a Forecast.
   // Where requests go: Open-Meteo's free API, or (SkyFire Pro) the Pro server with the licence.
@@ -167,27 +192,32 @@
   function elevationUrl() { return source ? source.elevation : ELEV_API; }
   function defaultFetch() { return source && source.fetch ? source.fetch : root.fetch.bind(root); }
 
-  function fetchForecast(nodes, dayIso, fetchFn) {
+  function fetchForecast(nodes, dayIso, fetchFn, wanted) {
     fetchFn = fetchFn || defaultFetch();
     var day = dayIso.slice(0, 10), next = new Date(Date.parse(day + "T00:00:00Z") + 86400000).toISOString().slice(0, 10);
-    var batches = [];
-    for (var i = 0; i < nodes.length; i += 100) batches.push(nodes.slice(i, i + 100));
-    var urls = batches.map(function (b) {
-      return forecastUrl() + "?latitude=" + b.map(function (p) { return p[0]; }).join(",") +
+    var from = forecastUrl(), f = new Forecast(), missing = [];
+    var keep = function (key) { return from + "|" + day + "|" + key; };
+    nodes.forEach(function (p) {
+      var key = nodeKey(p[0], p[1]), had = keptNodes.get(keep(key));
+      if (had) f.nodes[key] = had; else missing.push(p);
+    });
+    var url = function (b) {
+      return from + "?latitude=" + b.map(function (p) { return p[0]; }).join(",") +
         "&longitude=" + b.map(function (p) { return p[1]; }).join(",") +
         "&hourly=cloud_cover_low,cloud_cover_mid,cloud_cover_high,precipitation&models=" + MODELS.join(",") +
         "&start_date=" + day + "&end_date=" + next + "&timezone=GMT";
-    });
-    return inSequence(urls, fetchFn).then(function (parts) {
-      var f = new Forecast();
-      parts.forEach(function (j, i) {
-        var entries = Array.isArray(j) ? j : [j];
-        batches[i].forEach(function (pt, k) { f.add(pt[0], pt[1], entries[k]); });
+    };
+    return inBatches(missing, url, function (b, j) {
+      var entries = Array.isArray(j) ? j : [j];
+      b.forEach(function (pt, k) {
+        var key = nodeKey(pt[0], pt[1]);
+        f.add(pt[0], pt[1], entries[k]);
+        if (f.nodes[key]) keptNodes.put(keep(key), f.nodes[key]);
       });
-      return f;
-    });
+    }, fetchFn, wanted).then(function () { return f; });
   }
 
+  function nodeKey(lat, lon) { return lat.toFixed(2) + "," + lon.toFixed(2); }
   function Forecast() { this.nodes = {}; }
   Forecast.prototype.add = function (lat, lon, entry) {
     var h = entry && entry.hourly;
@@ -201,7 +231,7 @@
         if (Array.isArray(rain)) models[m].rain = rain;   // mm in the hour
       }
     });
-    this.nodes[lat.toFixed(2) + "," + lon.toFixed(2)] = { times: times, models: models };
+    this.nodes[nodeKey(lat, lon)] = { times: times, models: models };
   };
   Forecast.prototype.models = function () {
     var seen = {};
@@ -240,18 +270,7 @@
   };
 
   // ---- terrain ----------------------------------------------------------------------------------
-  // Ground elevation along the ray for azimuths az0..az1 (every PROFILE_AZ_STEP degrees), plus the pin itself.
-  // Same profiles from a local elevation function (the app's own 1 km terrain): no download at all.
-  // Returns null when any point falls outside it.
-  function localProfiles(lat, lon, az0, az1, elevAt) {
-    var plan = profilePlan(lat, lon, az0, az1), vals = [];
-    for (var i = 0; i < plan.pts.length; i++) {
-      var h = elevAt(plan.pts[i][0], plan.pts[i][1]);
-      if (h === null || h === undefined) return null;
-      vals.push(h);
-    }
-    return assemble(plan, vals);
-  }
+  // Ground elevation along the ray for azimuths az0..az1 (PROFILES of them), plus the pin itself.
   function profilePlan(lat, lon, az0, az1) {
     var span = ((az1 - az0) + 360) % 360, n = PROFILES - 1, azs = [], dists = [], backD = [];
     for (var i = 0; i <= n; i++) azs.push(az0 + span * i / n);
@@ -270,17 +289,28 @@
     return t;
   }
 
-  function fetchProfiles(lat, lon, az0, az1, fetchFn) {
+  // `elevAt(lat, lon)` (optional) is the app's own 1 km terrain, null outside it: only points beyond it are
+  // downloaded. (The far end of the ray nearly always is, so this must not be all or nothing.)
+  function fetchProfiles(lat, lon, az0, az1, fetchFn, elevAt, wanted) {
     fetchFn = fetchFn || defaultFetch();
-    var plan = profilePlan(lat, lon, az0, az1), pts = plan.pts, batches = [];
-    for (var j = 0; j < pts.length; j += 100) batches.push(pts.slice(j, j + 100));
-    var urls = batches.map(function (b) {
-      return elevationUrl() + "?latitude=" + b.map(function (p) { return p[0].toFixed(4); }).join(",") +
-        "&longitude=" + b.map(function (p) { return p[1].toFixed(4); }).join(",");
+    var plan = profilePlan(lat, lon, az0, az1), vals = [], missing = [];
+    var key = function (p) { return p[0].toFixed(4) + "," + p[1].toFixed(4); };
+    plan.pts.forEach(function (p, i) {
+      var h = elevAt ? elevAt(p[0], p[1]) : null;
+      if (h === null || h === undefined) h = keptHeights.get(key(p));
+      if (h === undefined) missing.push({ i: i, p: p }); else vals[i] = h;
     });
-    return inSequence(urls, fetchFn).then(function (js) {
-      return assemble(plan, [].concat.apply([], js.map(function (j) { return j.elevation || []; })));
-    });
+    var url = function (b) {
+      return elevationUrl() + "?latitude=" + b.map(function (m) { return m.p[0].toFixed(4); }).join(",") +
+        "&longitude=" + b.map(function (m) { return m.p[1].toFixed(4); }).join(",");
+    };
+    return inBatches(missing, url, function (b, j) {
+      b.forEach(function (m, k) {
+        var h = (j.elevation || [])[k];
+        vals[m.i] = h;
+        if (typeof h === "number") keptHeights.put(key(m.p), h);
+      });
+    }, fetchFn, wanted).then(function () { return assemble(plan, vals); });
   }
   function Terrain(ground, azs, dists, elev) { this.ground = ground; this.azs = azs; this.dists = dists; this.elev = elev; }
   // Elevation (m) at distance km along azimuth az: nearest profile, linear along it.
@@ -312,6 +342,33 @@
       if (h > rayHeight(d, alt, eyeM)) return { at: d, height: h };
     }
     return null;
+  }
+
+  // How much of the sun's light gets to a place high up, such as a mountain crest `h` metres above the sea:
+  // 1 = all of it, 0.5 = through broken cloud, 0 = none. Follows the ray from there toward the sun (apparent
+  // altitude `alt` at that place) through the terrain and the cloud layers. `elevAt(lat, lon)`: ground
+  // height, null where unknown. Cloud is only known where the check downloaded it, a fan from the pin;
+  // beside it, `beside(km)` gives the place that stands in for `km` along the ray.
+  function lightAt(forecast, lat, lon, h, az, alt, ms, model, elevAt, beside) {
+    var a = alt < 0 ? alt * (1 - K) : alt;   // sun down: so the ray just clears the sea where shadowHeight() is h
+    var top = LAYERS[LAYERS.length - 1].top, worst = 0;
+    for (var g = 2; g <= PROFILE_MAX_KM; g += g < 40 ? 1 : 3) {
+      var ray = rayHeight(g, a, h);
+      if (ray > HIGHEST_M) break;
+      var p = dest(lat, lon, az, g), ground = elevAt(p[0], p[1]);
+      if (ground !== null && ground !== undefined && ground > ray) return 0;
+    }
+    for (var d = STEP_KM / 2; d <= MAX_KM; d += STEP_KM) {
+      var y = rayHeight(d, a, h), layer = null;
+      if (y > top) break;
+      LAYERS.forEach(function (Lr) { if (y >= Lr.bottom && y < Lr.top) layer = Lr.id; });
+      if (!layer) continue;
+      var q = dest(lat, lon, az, d), c = forecast.cover(q[0], q[1], layer, ms, model);
+      if (c < 0 && beside) { var b = beside(d); c = forecast.cover(b[0], b[1], layer, ms, model); }
+      if (c >= BLOCK) return 0;
+      worst = Math.max(worst, c);
+    }
+    return worst >= PARTIAL ? 0.5 : 1;
   }
 
   // ---- verdicts ---------------------------------------------------------------------------------
@@ -418,7 +475,7 @@
   var api = { LAYERS: LAYERS, MODELS: MODELS, MODEL_NAMES: MODEL_NAMES, MAX_KM: MAX_KM, BLOCK: BLOCK, PARTIAL: PARTIAL,
     sunPos: sunPos, apparent: apparent, sunEvent: sunEvent, dest: dest, rayHeight: rayHeight, distanceAt: distanceAt,
     layerStretches: layerStretches, nodesFor: nodesFor, fetchForecast: fetchForecast, Forecast: Forecast,
-    configure: configure, fetchProfiles: fetchProfiles, localProfiles: localProfiles, BEHIND_KM: BEHIND_KM, Terrain: Terrain, hillsBlock: hillsBlock, PROFILE_STEP_KM: PROFILE_STEP_KM,
+    configure: configure, fetchProfiles: fetchProfiles, BEHIND_KM: BEHIND_KM, Terrain: Terrain, hillsBlock: hillsBlock, lightAt: lightAt, PROFILE_STEP_KM: PROFILE_STEP_KM,
     minute: minute, windowFor: windowFor, azRange: azRange, shadowHeight: shadowHeight, DARK_ALT: DARK_ALT, RAIN_MIN: RAIN_MIN, timeline: timeline, summary: summary };
   root.SkyLight = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
